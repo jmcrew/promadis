@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PROMADIS · Administración Integral</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">P</div>
+    <div>
+      <div class="brand-name">PROMADIS</div>
+      <div class="brand-sub">Administración Integral</div>
+    </div>
+  </div>
+  <div id="sessionBox" class="session-box hidden">
+    <span id="sessionLabel"></span>
+    <button id="logoutBtn" class="btn btn-ghost">Salir</button>
+  </div>
+</header>
+
+<main>
+  <!-- ======================= ACCESO ======================= -->
+  <section id="authView" class="card auth-card">
+    <div class="tabs">
+      <button class="tab active" data-authtab="admin">Administración</button>
+      <button class="tab" data-authtab="resident">Residente</button>
+    </div>
+
+    <div id="authAdmin">
+      <div id="adminSetupBox" class="hidden">
+        <h2>Crear contraseña de administrador</h2>
+        <p class="muted">Es la primera vez que se abre la app en este servidor. Define la contraseña de administración.</p>
+        <form id="adminSetupForm">
+          <label>Contraseña <input type="password" id="setupPassword" required minlength="6" autocomplete="new-password"></label>
+          <button class="btn btn-primary" type="submit">Crear y entrar</button>
+        </form>
+      </div>
+      <div id="adminLoginBox" class="hidden">
+        <h2>Acceso administración</h2>
+        <form id="adminLoginForm">
+          <label>Contraseña <input type="password" id="loginPassword" required autocomplete="current-password"></label>
+          <button class="btn btn-primary" type="submit">Entrar</button>
+        </form>
+      </div>
+    </div>
+
+    <div id="authResident" class="hidden">
+      <h2>Portal del residente</h2>
+      <p class="muted">Entra con tu código personal de 8 caracteres.</p>
+      <form id="residentLoginForm">
+        <label>Código <input type="text" id="residentCode" required maxlength="8" style="text-transform:uppercase" autocomplete="off"></label>
+        <button class="btn btn-primary" type="submit">Entrar</button>
+      </form>
+    </div>
+    <p id="authMsg" class="msg"></p>
+  </section>
+
+  <!-- ======================= ADMIN ======================= -->
+  <section id="adminView" class="hidden">
+    <nav class="sidenav" id="adminNav">
+      <button data-section="resumen" class="active">Resumen</button>
+      <button data-section="condominios">Condominios</button>
+      <button data-section="unidades">Unidades</button>
+      <button data-section="residentes">Residentes</button>
+      <button data-section="cargos">Cargos y cuotas</button>
+      <button data-section="lecturas">Lecturas de agua</button>
+      <button data-section="reservaciones">Reservaciones</button>
+      <button data-section="anuncios">Anuncios</button>
+      <button data-section="visitas">Visitas</button>
+      <button data-section="tickets">Tickets / reportes</button>
+      <button data-section="notas">Notas de prueba</button>
+      <button data-section="respaldo">Respaldo</button>
+    </nav>
+    <div class="content" id="adminContent"></div>
+  </section>
+
+  <!-- ======================= RESIDENTE ======================= -->
+  <section id="residentView" class="hidden">
+    <nav class="sidenav" id="residentNav">
+      <button data-rsection="inicio" class="active">Mi inicio</button>
+      <button data-rsection="cargos">Mis cargos</button>
+      <button data-rsection="consumo">Mi consumo de agua</button>
+      <button data-rsection="pago">Datos de pago</button>
+      <button data-rsection="anuncios">Anuncios</button>
+      <button data-rsection="reservaciones">Reservaciones</button>
+      <button data-rsection="visitas">Visitas</button>
+      <button data-rsection="reportes">Reportes</button>
+    </nav>
+    <div class="content" id="residentContent"></div>
+  </section>
+</main>
+
+<footer class="footer">PROMADIS · Administración Integral</footer>
+<script src="app.js"></script>
+</body>
+</html>
