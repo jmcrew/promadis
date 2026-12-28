@@ -5,13 +5,17 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = (v) => '$' + Number(v || 0).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtDate = (d) => { if (!d) return ''; const p = String(d).slice(0, 10).split('-'); return p.length === 3 ? `${p[2]}/${p[1]}/${p[0]}` : d; };
+const fmtDateTime = (d) => { if (!d) return ''; const s = String(d); return fmtDate(s) + (s.length > 10 ? ' ' + s.slice(11, 16) : ''); };
+const AGENT_VISIT_TYPES = ['rondín', 'supervisión', 'mantenimiento', 'cobranza', 'junta', 'otro'];
 
 let token = localStorage.getItem('promadis_token') || null;
 let role = localStorage.getItem('promadis_role') || null;
-let cache = { condos: [], units: [], residents: [] };
+let cache = { condos: [], units: [], residents: [], agents: [] };
 let adminSection = 'resumen';
 let residentSection = 'inicio';
+let agentSection = 'inicio';
 let meData = null;
+let agentData = null;
 
 async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
@@ -30,8 +34,11 @@ function show(view) {
   $('#authView').classList.toggle('hidden', view !== 'auth');
   $('#adminView').classList.toggle('hidden', view !== 'admin');
   $('#residentView').classList.toggle('hidden', view !== 'resident');
+  $('#agentView').classList.toggle('hidden', view !== 'agent');
   $('#sessionBox').classList.toggle('hidden', view === 'auth');
-  $('#sessionLabel').textContent = view === 'admin' ? 'Administración' : view === 'resident' && meData ? ('Residente: ' + meData.resident.name) : '';
+  $('#sessionLabel').textContent = view === 'admin' ? 'Administración'
+    : view === 'resident' && meData ? ('Residente: ' + meData.resident.name)
+    : view === 'agent' && agentData ? ('Agente: ' + agentData.agent.name) : '';
 }
 function msg(text, ok = false) { const m = $('#authMsg'); m.textContent = text || ''; m.className = 'msg' + (ok ? ' ok' : ''); }
 
@@ -40,6 +47,7 @@ $$('.tab').forEach(b => b.addEventListener('click', () => {
   $$('.tab').forEach(x => x.classList.toggle('active', x === b));
   $('#authAdmin').classList.toggle('hidden', b.dataset.authtab !== 'admin');
   $('#authResident').classList.toggle('hidden', b.dataset.authtab !== 'resident');
+  $('#authAgent').classList.toggle('hidden', b.dataset.authtab !== 'agent');
   msg('');
 }));
 async function bootAuth() {
@@ -68,9 +76,16 @@ $('#residentLoginForm').addEventListener('submit', async (e) => {
     setSession(r.token, 'resident'); await enterResident();
   } catch (err) { msg(err.message); }
 });
+$('#agentLoginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const r = await api('/api/agent/login', { method: 'POST', body: JSON.stringify({ code: $('#agentCode').value }) });
+    setSession(r.token, 'agent'); await enterAgent();
+  } catch (err) { msg(err.message); }
+});
 $('#logoutBtn').addEventListener('click', async () => {
   try { await api('/api/logout', { method: 'POST' }); } catch (e) { /* sesión ya inválida */ }
-  setSession(null, null); meData = null; show('auth'); bootAuth();
+  setSession(null, null); meData = null; agentData = null; show('auth'); bootAuth();
 });
 
 // ------------------------------------------------------------ utilidades admin
@@ -78,6 +93,10 @@ async function refreshCache() {
   cache.condos = await api('/api/condos');
   cache.units = await api('/api/units');
   cache.residents = await api('/api/residents');
+  cache.agents = await api('/api/agents');
+}
+function agentOptions(sel = '') {
+  return cache.agents.map(a => `<option value="${a.id}" ${String(sel) === String(a.id) ? 'selected' : ''}>${esc(a.name)}${a.role ? ' · ' + esc(a.role) : ''}</option>`).join('');
 }
 function condoOptions(sel = '') {
   return cache.condos.map(c => `<option value="${c.id}" ${String(sel) === String(c.id) ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
@@ -103,7 +122,7 @@ $('#adminNav').addEventListener('click', (e) => {
 });
 async function renderAdmin() {
   const el = $('#adminContent');
-  const fn = { resumen: aResumen, condominios: aCondominios, unidades: aUnidades, residentes: aResidentes, cargos: aCargos, conciliacion: aConciliacion, lecturas: aLecturas, reservaciones: aReservaciones, anuncios: aAnuncios, visitas: aVisitas, tickets: aTickets, notas: aNotas, respaldo: aRespaldo }[adminSection];
+  const fn = { resumen: aResumen, condominios: aCondominios, unidades: aUnidades, residentes: aResidentes, agentes: aAgentes, cargos: aCargos, conciliacion: aConciliacion, lecturas: aLecturas, reservaciones: aReservaciones, anuncios: aAnuncios, visitas: aVisitas, tickets: aTickets, notas: aNotas, reportes: aReportes, respaldo: aRespaldo }[adminSection];
   el.innerHTML = '<div class="panel">Cargando…</div>';
   try { await fn(el); } catch (err) { el.innerHTML = `<div class="panel"><p class="msg">${esc(err.message)}</p></div>`; }
 }
@@ -124,6 +143,8 @@ async function aResumen(el) {
       <div class="stat"><div class="num">${st.counts.condos}</div><div class="lbl">Condominios</div></div>
       <div class="stat"><div class="num">${st.counts.units}</div><div class="lbl">Unidades</div></div>
       <div class="stat"><div class="num">${st.counts.residents}</div><div class="lbl">Residentes</div></div>
+      <div class="stat"><div class="num">${st.counts.agents || 0}</div><div class="lbl">Agentes</div></div>
+      <div class="stat"><div class="num">${st.counts.agent_visits || 0}</div><div class="lbl">Visitas de agente a plaza</div></div>
       <div class="stat"><div class="num">${st.counts.charges_pending}</div><div class="lbl">Cargos pendientes</div></div>
       <div class="stat"><div class="num money">${money(deuda)}</div><div class="lbl">Saldo por cobrar</div></div>
       <div class="stat"><div class="num">${tickets.filter(t => t.status !== 'cerrado').length}</div><div class="lbl">Tickets abiertos</div></div>
@@ -236,6 +257,178 @@ async function aResidentes(el) {
     if (!confirm('¿Eliminar este residente?')) return;
     await api('/api/residents/' + b.dataset.delRes, { method: 'DELETE' }); renderAdmin();
   }));
+}
+
+// Lee varias fotos de un input file y las reduce a un tamaño razonable
+// (máx. 1400 px, JPEG) para guardarlas como evidencia sin saturar la base.
+function readOneImageDownscaled(file) {
+  return new Promise((resolve) => {
+    const rd = new FileReader();
+    rd.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const max = 1400;
+        let w = img.width, h = img.height;
+        if (w > max || h > max) { const k = max / Math.max(w, h); w = Math.round(w * k); h = Math.round(h * k); }
+        const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+        cv.getContext('2d').drawImage(img, 0, 0, w, h);
+        resolve(cv.toDataURL('image/jpeg', 0.85));
+      };
+      img.onerror = () => resolve(rd.result);
+      img.src = rd.result;
+    };
+    rd.onerror = () => resolve(null);
+    rd.readAsDataURL(file);
+  });
+}
+async function readVisitPhotos(input) {
+  const files = [...((input && input.files) || [])].slice(0, 12);
+  const out = [];
+  for (const f of files) { const d = await readOneImageDownscaled(f); if (d) out.push(d); }
+  return out;
+}
+function visitPhotosHtml(v) {
+  if (!v.photo_keys || !v.photo_keys.length) return '';
+  return `<div class="photo-strip">${v.photo_keys.map(k => `<a href="/api/photos/${esc(k)}?token=${encodeURIComponent(token)}" target="_blank" rel="noopener"><img class="thumb" src="/api/photos/${esc(k)}?token=${encodeURIComponent(token)}" alt="Evidencia de la visita"></a>`).join('')}</div>`;
+}
+function visitTypeOptions(sel = '') {
+  return AGENT_VISIT_TYPES.map(t => `<option value="${esc(t)}" ${sel === t ? 'selected' : ''}>${esc(t)}</option>`).join('');
+}
+function nowLocalInput() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+let assignAgentId = null;
+let bitacoraFilter = { condo_id: '', agent_id: '' };
+async function aAgentes(el) {
+  await refreshCache();
+  const q = new URLSearchParams();
+  if (bitacoraFilter.condo_id) q.set('condo_id', bitacoraFilter.condo_id);
+  if (bitacoraFilter.agent_id) q.set('agent_id', bitacoraFilter.agent_id);
+  const visits = await api('/api/agent-visits' + (q.toString() ? '?' + q.toString() : ''));
+  const assignAgent = assignAgentId ? cache.agents.find(a => String(a.id) === String(assignAgentId)) : null;
+  el.innerHTML = `<div class="panel"><h2>Agentes</h2>
+    <p class="muted">Personal de la administradora. Cada agente entra a su portal con su código personal y solo ve las cuentas (condominios) que le asignes.</p>
+    <form id="agentForm" class="form-grid">
+      <label>Nombre *<input name="name" required></label>
+      <label>Puesto / rol<input name="role" placeholder="Ej. Supervisor, Cobranza"></label>
+      <label>Teléfono<input name="phone"></label>
+      <label>Correo<input name="email" type="email"></label>
+      <label>Código (vacío = automático)<input name="code" maxlength="8" style="text-transform:uppercase"></label>
+      <div><button class="btn btn-primary" type="submit">Agregar agente</button></div>
+    </form><p class="msg" id="agentMsg"></p></div>
+    <div class="panel"><h3>Registrados</h3>
+    ${cache.agents.length ? `<table><tr><th>Nombre</th><th>Puesto</th><th>Contacto</th><th>Código</th><th>Estado</th><th>Cuentas asignadas</th><th></th></tr>
+      ${cache.agents.map(a => `<tr><td><strong>${esc(a.name)}</strong></td><td>${esc(a.role)}</td>
+      <td>${esc(a.phone)}<br><span class="muted">${esc(a.email)}</span></td><td><code>${esc(a.code)}</code></td><td>${statusPill(a.status)}</td>
+      <td>${a.condo_names.length ? a.condo_names.map(esc).join('<br>') : '<span class="muted">Ninguna</span>'}</td>
+      <td><div class="row-actions"><button class="btn btn-small" data-assign="${a.id}">Asignar cuentas</button>
+      <button class="btn btn-small" data-newcode-agent="${a.id}">Nuevo código</button>
+      <button class="btn btn-small btn-danger" data-del-agent="${a.id}">Eliminar</button></div></td></tr>`).join('')}</table>`
+      : '<p class="muted">Todavía no hay agentes.</p>'}
+    ${assignAgent ? `<div class="assign-box"><h3>Asignar cuentas a ${esc(assignAgent.name)}</h3>
+      <form id="assignForm">
+        <div class="check-grid">
+          ${cache.condos.map(c => `<label class="check-item"><input type="checkbox" name="condo_id" value="${c.id}" ${assignAgent.condo_ids.includes(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') || '<p class="muted">Primero registra un condominio.</p>'}
+        </div>
+        <div class="row-actions"><button class="btn btn-primary" type="submit" style="width:auto">Guardar asignación</button>
+        <button class="btn" type="button" id="assignCancel">Cerrar</button></div>
+      </form><p class="msg" id="assignMsg"></p></div>` : ''}
+    </div>
+    <div class="panel"><h3>Bitácora de visitas a plaza</h3>
+    <p class="muted">Registro de las visitas del agente a cada cuenta: quién fue, cuándo, qué hizo y sus fotos de evidencia. (Estas son las visitas del personal; las «Visitas» de invitados a las unidades están en su propia pestaña.)</p>
+    <form id="bitacoraForm" class="form-grid">
+      <label>Agente *<select name="agent_id" required>${agentOptions()}</select></label>
+      <label>Condominio / cuenta *<select name="condo_id" required>${condoOptions()}</select></label>
+      <label>Fecha y hora *<input name="visited_at" type="datetime-local" required value="${nowLocalInput()}"></label>
+      <label>Motivo / actividad<select name="activity_type">${visitTypeOptions()}</select></label>
+      <label>Fotos de evidencia<input name="photos" type="file" accept="image/*" multiple></label>
+      <label style="grid-column:1/-1">Descripción de lo realizado<textarea name="description" placeholder="Qué se hizo en la visita"></textarea></label>
+      <div><button class="btn btn-primary" type="submit">Registrar visita</button></div>
+    </form><p class="msg" id="bitacoraMsg"></p>
+    <div class="toolbar">
+      <label>Condominio <select id="bitCondoFilter"><option value="">Todos</option>${condoOptions(bitacoraFilter.condo_id)}</select></label>
+      <label>Agente <select id="bitAgentFilter"><option value="">Todos</option>${agentOptions(bitacoraFilter.agent_id)}</select></label>
+    </div>
+    ${visits.length ? `<table><tr><th>Fecha y hora</th><th>Agente</th><th>Cuenta</th><th>Actividad</th><th>Lo realizado</th><th>Fotos</th><th></th></tr>
+      ${visits.map(v => `<tr><td style="white-space:nowrap">${fmtDateTime(v.visited_at)}</td><td><strong>${esc(v.agent_name)}</strong></td><td>${esc(v.condo_name)}</td>
+      <td>${esc(v.activity_type)}</td><td>${esc(v.description)}</td><td>${visitPhotosHtml(v) || '<span class="muted">—</span>'}</td>
+      <td><button class="btn btn-small btn-danger" data-del-visit-log="${v.id}">Eliminar</button></td></tr>`).join('')}</table>`
+      : '<p class="muted">No hay visitas registradas con este filtro.</p>'}</div>`;
+  $('#agentForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try { await api('/api/agents', { method: 'POST', body: JSON.stringify(formData(e.target)) }); renderAdmin(); }
+    catch (err) { $('#agentMsg').textContent = err.message; }
+  });
+  $$('[data-newcode-agent]').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('¿Generar un código nuevo? El anterior dejará de funcionar.')) return;
+    await api('/api/agents/' + b.dataset.newcodeAgent + '/new-code', { method: 'POST' }); renderAdmin();
+  }));
+  $$('[data-del-agent]').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('¿Eliminar este agente con su bitácora de visitas?')) return;
+    await api('/api/agents/' + b.dataset.delAgent, { method: 'DELETE' });
+    if (String(assignAgentId) === String(b.dataset.delAgent)) assignAgentId = null;
+    renderAdmin();
+  }));
+  $$('[data-assign]').forEach(b => b.addEventListener('click', () => {
+    assignAgentId = String(assignAgentId) === String(b.dataset.assign) ? null : b.dataset.assign;
+    renderAdmin();
+  }));
+  if (assignAgent) {
+    $('#assignCancel').addEventListener('click', () => { assignAgentId = null; renderAdmin(); });
+    $('#assignForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const ids = $$('input[name=condo_id]:checked', e.target).map(i => Number(i.value));
+      try {
+        await api('/api/agents/' + assignAgent.id + '/condos', { method: 'POST', body: JSON.stringify({ condo_ids: ids }) });
+        renderAdmin();
+      } catch (err) { $('#assignMsg').textContent = err.message; }
+    });
+  }
+  $('#bitacoraForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const d = formData(e.target);
+      const photos = await readVisitPhotos($('input[name=photos]', e.target));
+      await api('/api/agent-visits', { method: 'POST', body: JSON.stringify({ agent_id: d.agent_id, condo_id: d.condo_id, visited_at: d.visited_at, activity_type: d.activity_type, description: d.description, photos }) });
+      renderAdmin();
+    } catch (err) { $('#bitacoraMsg').textContent = err.message; }
+  });
+  $('#bitCondoFilter').addEventListener('change', (e) => { bitacoraFilter.condo_id = e.target.value; renderAdmin(); });
+  $('#bitAgentFilter').addEventListener('change', (e) => { bitacoraFilter.agent_id = e.target.value; renderAdmin(); });
+  $$('[data-del-visit-log]').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('¿Eliminar esta visita de la bitácora con sus fotos?')) return;
+    await api('/api/agent-visits/' + b.dataset.delVisitLog, { method: 'DELETE' }); renderAdmin();
+  }));
+}
+
+async function aReportes(el) {
+  await refreshCache();
+  const period = new Date().toISOString().slice(0, 7);
+  el.innerHTML = `<div class="panel"><h2>Reportes mensuales</h2>
+    <p class="muted">Elige la cuenta y el mes. Cada reporte se abre en una pestaña nueva, listo para imprimir o guardar como PDF.</p>
+    <form id="reportForm" class="form-grid">
+      <label>Condominio / cuenta *<select id="repCondo">${condoOptions()}</select></label>
+      <label>Mes *<input id="repPeriod" type="month" value="${period}"></label>
+    </form>
+    <div class="row-actions" style="margin-top:10px">
+      <button class="btn btn-primary" style="width:auto" id="repActivity">Reporte de actividades</button>
+      <button class="btn" id="repFinancial">Reporte financiero</button>
+    </div>
+    <p class="muted" style="margin-top:12px"><strong>Actividades:</strong> visitas del agente a la plaza en el mes (con fotos), tickets, anuncios y reservaciones.<br>
+    <strong>Financiero:</strong> cargos generados por tipo, cobranza del mes, depósitos conciliados y pendientes al cierre, con totales.</p>
+    <p class="msg" id="repMsg"></p></div>`;
+  const open = (kind) => {
+    const cid = $('#repCondo').value;
+    const per = $('#repPeriod').value;
+    if (!cid) { $('#repMsg').textContent = 'Primero registra un condominio'; return; }
+    if (!per) { $('#repMsg').textContent = 'Elige el mes'; return; }
+    window.open(`/api/reports/${kind}?condo_id=${cid}&period=${per}&token=${encodeURIComponent(token)}`, '_blank');
+  };
+  $('#repActivity').addEventListener('click', () => open('activity'));
+  $('#repFinancial').addEventListener('click', () => open('financial'));
 }
 
 async function aCargos(el) {
@@ -776,6 +969,86 @@ function rAnunciosHtml(m) {
       : '<p class="muted">No hay anuncios.</p>'}</div>`;
 }
 
+// ------------------------------------------------------------ portal del agente
+async function enterAgent() {
+  agentData = await api('/api/agent/me');
+  show('agent');
+  renderAgent();
+}
+$('#agentNav').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-gsection]'); if (!b) return;
+  agentSection = b.dataset.gsection;
+  $$('#agentNav button').forEach(x => x.classList.toggle('active', x === b));
+  renderAgent();
+});
+async function renderAgent() {
+  const el = $('#agentContent');
+  try { agentData = await api('/api/agent/me'); } catch (err) { el.innerHTML = `<div class="panel"><p class="msg">${esc(err.message)}</p></div>`; return; }
+  const g = agentData;
+  const month = new Date().toISOString().slice(0, 7);
+  const myMonthVisits = g.visits.filter(v => String(v.visited_at).slice(0, 7) === month).length;
+  const head = `<div class="panel"><h2>Hola, ${esc(g.agent.name)}</h2>
+    <p class="muted">${esc(g.agent.role || 'Agente')} · PROMADIS · Administración Integral</p>
+    <div class="grid">
+      <div class="stat"><div class="num">${g.condos.length}</div><div class="lbl">Cuentas asignadas</div></div>
+      <div class="stat"><div class="num">${myMonthVisits}</div><div class="lbl">Visitas registradas este mes</div></div>
+      <div class="stat"><div class="num">${g.visits.length}</div><div class="lbl">Visitas en mi bitácora</div></div>
+    </div></div>`;
+  if (agentSection === 'inicio') {
+    el.innerHTML = head + `<div class="panel"><h3>Mis condominios asignados</h3>
+      ${g.condos.length ? `<table><tr><th>Cuenta</th><th>Dirección</th><th>Mis visitas</th></tr>
+        ${g.condos.map(c => `<tr><td><strong>${esc(c.name)}</strong></td><td>${esc(c.address)}</td>
+        <td>${g.visits.filter(v => String(v.condo_id) === String(c.id)).length}</td></tr>`).join('')}</table>`
+        : '<p class="muted">Todavía no tienes cuentas asignadas. Pide a la administración que te asigne tus condominios.</p>'}</div>`;
+    return;
+  }
+  if (agentSection === 'bitacora') {
+    el.innerHTML = head + `<div class="panel"><h3>Registrar visita a plaza</h3>
+      <p class="muted">Deja asentada tu visita: a qué cuenta fuiste, qué actividad realizaste y las fotos de evidencia.</p>
+      <form id="gVisitForm" class="form-grid">
+        <label>Condominio / cuenta *<select name="condo_id" required>${g.condos.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label>
+        <label>Fecha y hora *<input name="visited_at" type="datetime-local" required value="${nowLocalInput()}"></label>
+        <label>Motivo / actividad<select name="activity_type">${visitTypeOptions()}</select></label>
+        <label>Fotos de evidencia<input name="photos" type="file" accept="image/*" multiple></label>
+        <label style="grid-column:1/-1">Descripción de lo realizado<textarea name="description" placeholder="Qué se hizo en la visita"></textarea></label>
+        <div><button class="btn btn-primary" type="submit">Registrar visita</button></div>
+      </form><p class="msg" id="gVisitMsg"></p>
+      <h3>Mi bitácora</h3>
+      ${g.visits.length ? `<table><tr><th>Fecha y hora</th><th>Cuenta</th><th>Actividad</th><th>Lo realizado</th><th>Fotos</th></tr>
+        ${g.visits.map(v => `<tr><td style="white-space:nowrap">${fmtDateTime(v.visited_at)}</td><td>${esc(v.condo_name)}</td>
+        <td>${esc(v.activity_type)}</td><td>${esc(v.description)}</td><td>${visitPhotosHtml(v) || '<span class="muted">—</span>'}</td></tr>`).join('')}</table>`
+        : '<p class="muted">Todavía no registras visitas.</p>'}</div>`;
+    $('#gVisitForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const d = formData(e.target);
+        const photos = await readVisitPhotos($('input[name=photos]', e.target));
+        await api('/api/agent/visits', { method: 'POST', body: JSON.stringify({ condo_id: d.condo_id, visited_at: d.visited_at, activity_type: d.activity_type, description: d.description, photos }) });
+        renderAgent();
+      } catch (err) { $('#gVisitMsg').textContent = err.message; }
+    });
+    return;
+  }
+  if (agentSection === 'reporte') {
+    el.innerHTML = head + `<div class="panel"><h3>Reporte mensual de actividades</h3>
+      <p class="muted">Genera el reporte de una de tus cuentas: visitas del mes con fotos, tickets, anuncios y reservaciones. Se abre listo para imprimir o guardar como PDF.</p>
+      <form id="gReportForm" class="form-grid">
+        <label>Condominio / cuenta *<select id="gRepCondo">${g.condos.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label>
+        <label>Mes *<input id="gRepPeriod" type="month" value="${month}"></label>
+        <div><button class="btn btn-primary" type="submit">Generar reporte</button></div>
+      </form><p class="msg" id="gRepMsg"></p></div>`;
+    $('#gReportForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const cid = $('#gRepCondo').value;
+      const per = $('#gRepPeriod').value;
+      if (!cid) { $('#gRepMsg').textContent = 'No tienes cuentas asignadas'; return; }
+      if (!per) { $('#gRepMsg').textContent = 'Elige el mes'; return; }
+      window.open(`/api/agent/reports/activity?condo_id=${cid}&period=${per}&token=${encodeURIComponent(token)}`, '_blank');
+    });
+    return;
+  }
+}
+
 // ------------------------------------------------------------ arranque
 (async function init() {
   if (token && role === 'admin') {
@@ -783,6 +1056,9 @@ function rAnunciosHtml(m) {
   }
   if (token && role === 'resident') {
     try { await enterResident(); return; } catch (e) { setSession(null, null); }
+  }
+  if (token && role === 'agent') {
+    try { await enterAgent(); return; } catch (e) { setSession(null, null); }
   }
   show('auth');
   bootAuth();

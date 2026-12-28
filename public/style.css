@@ -69,6 +69,12 @@ th { color: var(--muted); font-weight: 600; font-size: 12.5px; }
 .qr-img { width: 220px; height: 220px; border: 1px solid var(--line); border-radius: 10px; }
 .ref-big { font-size: 34px; font-weight: 700; letter-spacing: 3px; color: var(--accent-dark); }
 .thumb { width: 64px; height: 64px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); cursor: pointer; }
+.photo-strip { display: flex; gap: 6px; flex-wrap: wrap; }
+.check-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 4px 14px; margin-bottom: 12px; }
+.check-item { display: flex !important; align-items: center; gap: 8px; color: var(--ink) !important; font-size: 14px !important; margin-bottom: 4px !important; }
+.check-item input { width: auto; margin: 0; }
+.assign-box { border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-top: 14px; background: #f8fafc; }
+.assign-box h3 { margin-top: 0; }
 .footer { text-align: center; color: var(--muted); font-size: 12.5px; padding: 18px; }
 
 @media (max-width: 760px) {
