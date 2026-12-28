@@ -69,6 +69,24 @@ CREATE TABLE IF NOT EXISTS residents (
   code TEXT UNIQUE NOT NULL, status TEXT DEFAULT 'activo',
   created_at TEXT
 );
+CREATE TABLE IF NOT EXISTS agents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL, role TEXT DEFAULT '',
+  phone TEXT DEFAULT '', email TEXT DEFAULT '',
+  code TEXT UNIQUE NOT NULL, status TEXT DEFAULT 'activo',
+  created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS agent_condos (
+  agent_id INTEGER NOT NULL, condo_id INTEGER NOT NULL,
+  UNIQUE(agent_id, condo_id)
+);
+CREATE TABLE IF NOT EXISTS agent_visits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id INTEGER NOT NULL, condo_id INTEGER NOT NULL,
+  visited_at TEXT NOT NULL, activity_type TEXT DEFAULT 'otro',
+  description TEXT DEFAULT '', photo_keys TEXT DEFAULT '[]',
+  created_at TEXT
+);
 CREATE TABLE IF NOT EXISTS charges (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   condo_id INTEGER NOT NULL, unit_id INTEGER NOT NULL,
@@ -125,6 +143,7 @@ function ensureColumn(table, col, ddl) {
   if (!cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
 }
 ensureColumn('units', 'pay_ref', "pay_ref TEXT DEFAULT ''");
+ensureColumn('sessions', 'agent_id', 'agent_id INTEGER');
 
 // ---------------------------------------------------------------- helpers
 const now = () => new Date().toISOString();
@@ -136,6 +155,7 @@ function genCode(len = 8) {
     const bytes = crypto.randomBytes(len);
     for (let i = 0; i < len; i++) c += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
     if (!db.get('SELECT id FROM residents WHERE code = ?', [c]) &&
+        !db.get('SELECT id FROM agents WHERE code = ?', [c]) &&
         !db.get('SELECT id FROM visits WHERE access_code = ?', [c])) return c;
   }
   throw new Error('No se pudo generar código único');
@@ -174,11 +194,11 @@ function verifyPassword(pw, stored) {
 function getSetting(k) { const r = db.get('SELECT value FROM settings WHERE key = ?', [k]); return r ? r.value : null; }
 function setSetting(k, v) { db.run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [k, v]); }
 
-function newSession(role, residentId) {
+function newSession(role, residentId, agentId) {
   const token = crypto.randomBytes(32).toString('hex');
   const expires = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
-  db.run('INSERT INTO sessions (token, role, resident_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)',
-    [token, role, residentId || null, now(), expires]);
+  db.run('INSERT INTO sessions (token, role, resident_id, agent_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [token, role, residentId || null, agentId || null, now(), expires]);
   return token;
 }
 function getSession(req) {
@@ -201,6 +221,19 @@ function requireResident(req, res, next) {
   const r = db.get('SELECT * FROM residents WHERE id = ? AND status = ?', [s.resident_id, 'activo']);
   if (!r) return res.status(401).json({ error: 'Residente no válido' });
   req.session = s; req.resident = r; next();
+}
+function requireAgent(req, res, next) {
+  const s = getSession(req);
+  if (!s || s.role !== 'agent' || !s.agent_id) return res.status(401).json({ error: 'Sesión de agente requerida' });
+  const a = db.get('SELECT * FROM agents WHERE id = ? AND status = ?', [s.agent_id, 'activo']);
+  if (!a) return res.status(401).json({ error: 'Agente no válido' });
+  req.session = s; req.agent = a; next();
+}
+function agentCondos(agentId) {
+  return db.all(`SELECT c.* FROM agent_condos ac JOIN condos c ON c.id = ac.condo_id WHERE ac.agent_id = ? ORDER BY c.name`, [agentId]);
+}
+function agentHasCondo(agentId, condoId) {
+  return !!db.get('SELECT agent_id FROM agent_condos WHERE agent_id = ? AND condo_id = ?', [agentId, condoId]);
 }
 // Enriquecer lectura con consumo (diferencia contra la lectura anterior de la unidad)
 function withConsumption(rows) {
@@ -228,6 +261,8 @@ app.get('/api/state', (req, res) => {
       condos: db.get('SELECT COUNT(*) c FROM condos').c,
       units: db.get('SELECT COUNT(*) c FROM units').c,
       residents: db.get('SELECT COUNT(*) c FROM residents').c,
+      agents: db.get('SELECT COUNT(*) c FROM agents').c,
+      agent_visits: db.get('SELECT COUNT(*) c FROM agent_visits').c,
       charges_pending: db.get("SELECT COUNT(*) c FROM charges WHERE status = 'pendiente'").c,
     },
   });
@@ -252,6 +287,12 @@ app.post('/api/resident/login', (req, res) => {
   const r = db.get('SELECT * FROM residents WHERE code = ? AND status = ?', [code, 'activo']);
   if (!r) return res.status(401).json({ error: 'Código no válido' });
   res.json({ ok: true, token: newSession('resident', r.id), resident: { id: r.id, name: r.name, unit_id: r.unit_id } });
+});
+app.post('/api/agent/login', (req, res) => {
+  const code = String(req.body.code || '').trim().toUpperCase();
+  const a = db.get('SELECT * FROM agents WHERE code = ? AND status = ?', [code, 'activo']);
+  if (!a) return res.status(401).json({ error: 'Código no válido' });
+  res.json({ ok: true, token: newSession('agent', null, a.id), agent: { id: a.id, name: a.name, role: a.role } });
 });
 app.post('/api/logout', (req, res) => {
   const s = getSession(req);
@@ -286,6 +327,9 @@ app.delete('/api/condos/:id', requireAdmin, (req, res) => {
     db.run('DELETE FROM tickets WHERE unit_id = ?', [uid]);
     db.run('DELETE FROM residents WHERE unit_id = ?', [uid]);
   }
+  for (const av of db.all('SELECT * FROM agent_visits WHERE condo_id = ?', [req.params.id])) deleteVisitPhotos(av);
+  db.run('DELETE FROM agent_visits WHERE condo_id = ?', [req.params.id]);
+  db.run('DELETE FROM agent_condos WHERE condo_id = ?', [req.params.id]);
   db.run('DELETE FROM reservations WHERE condo_id = ?', [req.params.id]);
   db.run('DELETE FROM announcements WHERE condo_id = ?', [req.params.id]);
   db.run('DELETE FROM units WHERE condo_id = ?', [req.params.id]);
@@ -360,6 +404,120 @@ app.post('/api/residents/:id/new-code', requireAdmin, (req, res) => {
 app.delete('/api/residents/:id', requireAdmin, (req, res) => {
   db.run('DELETE FROM sessions WHERE resident_id = ?', [req.params.id]);
   db.run('DELETE FROM residents WHERE id = ?', [req.params.id]);
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------- admin: agentes y bitácora de visitas a plaza
+// Los agentes son el personal de la administradora. Cada agente tiene su
+// código personal de 8 caracteres (igual que los residentes) y solo ve en su
+// portal los condominios que el admin le asigna. La bitácora (agent_visits)
+// NO es la tabla visits: esa es de invitados a las unidades con código de
+// caseta; esta es el registro de visitas del agente a cada plaza/cuenta.
+const AGENT_VISIT_TYPES = ['rondín', 'supervisión', 'mantenimiento', 'cobranza', 'junta', 'otro'];
+function parsePhotoKeys(v) { try { const a = JSON.parse(v || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
+function deleteVisitPhotos(visit) {
+  for (const k of parsePhotoKeys(visit.photo_keys)) db.run('DELETE FROM assets WHERE key = ?', [k]);
+}
+function agentRow(a) {
+  const rows = db.all(`SELECT ac.condo_id, c.name AS condo_name FROM agent_condos ac JOIN condos c ON c.id = ac.condo_id WHERE ac.agent_id = ? ORDER BY c.name`, [a.id]);
+  return { ...a, condo_ids: rows.map(r => r.condo_id), condo_names: rows.map(r => r.condo_name) };
+}
+app.get('/api/agents', requireAdmin, (req, res) => {
+  res.json(db.all('SELECT * FROM agents ORDER BY name').map(agentRow));
+});
+app.post('/api/agents', requireAdmin, (req, res) => {
+  const b = req.body;
+  if (!b.name) return res.status(400).json({ error: 'El agente necesita nombre' });
+  const code = (b.code || '').trim().toUpperCase() || genCode(8);
+  if (!/^[A-Z0-9]{8}$/.test(code)) return res.status(400).json({ error: 'El código debe tener 8 caracteres (letras y números)' });
+  if (db.get('SELECT id FROM agents WHERE code = ?', [code]) || db.get('SELECT id FROM residents WHERE code = ?', [code])) {
+    return res.status(409).json({ error: 'Ese código ya está en uso' });
+  }
+  const r = db.run(`INSERT INTO agents (name, role, phone, email, code, status, created_at) VALUES (?, ?, ?, ?, ?, 'activo', ?) RETURNING id`,
+    [b.name, b.role || '', b.phone || '', b.email || '', code, now()]);
+  res.json(agentRow(db.get('SELECT * FROM agents WHERE id = ?', [r.lastID])));
+});
+app.put('/api/agents/:id', requireAdmin, (req, res) => {
+  const b = req.body;
+  const current = db.get('SELECT * FROM agents WHERE id = ?', [req.params.id]);
+  if (!current) return res.status(404).json({ error: 'Agente no encontrado' });
+  db.run(`UPDATE agents SET name = ?, role = ?, phone = ?, email = ?, status = ? WHERE id = ?`,
+    [b.name ?? current.name, b.role ?? current.role, b.phone ?? current.phone, b.email ?? current.email, b.status || current.status, req.params.id]);
+  res.json(agentRow(db.get('SELECT * FROM agents WHERE id = ?', [req.params.id])));
+});
+app.post('/api/agents/:id/new-code', requireAdmin, (req, res) => {
+  if (!db.get('SELECT id FROM agents WHERE id = ?', [req.params.id])) return res.status(404).json({ error: 'Agente no encontrado' });
+  const code = genCode(8);
+  db.run('UPDATE agents SET code = ? WHERE id = ?', [code, req.params.id]);
+  res.json({ ok: true, code });
+});
+app.post('/api/agents/:id/condos', requireAdmin, (req, res) => {
+  const agent = db.get('SELECT * FROM agents WHERE id = ?', [req.params.id]);
+  if (!agent) return res.status(404).json({ error: 'Agente no encontrado' });
+  const ids = Array.isArray(req.body.condo_ids) ? req.body.condo_ids.map(Number).filter(Boolean) : [];
+  for (const cid of ids) {
+    if (!db.get('SELECT id FROM condos WHERE id = ?', [cid])) return res.status(400).json({ error: 'Condominio no válido: ' + cid });
+  }
+  db.run('DELETE FROM agent_condos WHERE agent_id = ?', [agent.id]);
+  for (const cid of ids) db.run('INSERT INTO agent_condos (agent_id, condo_id) VALUES (?, ?)', [agent.id, cid]);
+  res.json(agentRow(agent));
+});
+app.delete('/api/agents/:id', requireAdmin, (req, res) => {
+  for (const av of db.all('SELECT * FROM agent_visits WHERE agent_id = ?', [req.params.id])) deleteVisitPhotos(av);
+  db.run('DELETE FROM agent_visits WHERE agent_id = ?', [req.params.id]);
+  db.run('DELETE FROM agent_condos WHERE agent_id = ?', [req.params.id]);
+  db.run('DELETE FROM sessions WHERE agent_id = ?', [req.params.id]);
+  db.run('DELETE FROM agents WHERE id = ?', [req.params.id]);
+  res.json({ ok: true });
+});
+
+function saveAgentVisit(b, agentId) {
+  const agent = db.get('SELECT * FROM agents WHERE id = ?', [agentId]);
+  if (!agent) return { error: 'Agente no válido' };
+  const condo = db.get('SELECT * FROM condos WHERE id = ?', [b.condo_id]);
+  if (!condo) return { error: 'Condominio no válido' };
+  const visitedAt = String(b.visited_at || '').replace('T', ' ').slice(0, 16);
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(visitedAt)) return { error: 'Falta la fecha y hora de la visita' };
+  const type = AGENT_VISIT_TYPES.includes(b.activity_type) ? b.activity_type : 'otro';
+  const keys = [];
+  if (Array.isArray(b.photos)) {
+    for (const p of b.photos.slice(0, 12)) {
+      if (p && String(p).startsWith('data:image/')) {
+        const key = 'agentvisit-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
+        db.run('INSERT INTO assets (key, data, kind, created_at) VALUES (?, ?, ?, ?)', [key, p, 'agent_visit', now()]);
+        keys.push(key);
+      }
+    }
+  }
+  const r = db.run(`INSERT INTO agent_visits (agent_id, condo_id, visited_at, activity_type, description, photo_keys, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    [agent.id, condo.id, visitedAt, type, b.description || '', JSON.stringify(keys), now()]);
+  return db.get('SELECT * FROM agent_visits WHERE id = ?', [r.lastID]);
+}
+function agentVisitRow(v) {
+  return { ...v, photo_keys: parsePhotoKeys(v.photo_keys), photo_count: parsePhotoKeys(v.photo_keys).length };
+}
+app.get('/api/agent-visits', requireAdmin, (req, res) => {
+  const where = [], p = [];
+  if (req.query.condo_id) { where.push('av.condo_id = ?'); p.push(req.query.condo_id); }
+  if (req.query.agent_id) { where.push('av.agent_id = ?'); p.push(req.query.agent_id); }
+  if (req.query.period) { where.push('substr(av.visited_at, 1, 7) = ?'); p.push(req.query.period); }
+  const q = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const rows = db.all(`SELECT av.*, a.name AS agent_name, c.name AS condo_name FROM agent_visits av
+    JOIN agents a ON a.id = av.agent_id JOIN condos c ON c.id = av.condo_id ${q}
+    ORDER BY av.visited_at DESC, av.id DESC LIMIT 500`, p);
+  res.json(rows.map(agentVisitRow));
+});
+app.post('/api/agent-visits', requireAdmin, (req, res) => {
+  if (!req.body.agent_id) return res.status(400).json({ error: 'Falta el agente' });
+  const out = saveAgentVisit(req.body, req.body.agent_id);
+  if (out.error) return res.status(400).json({ error: out.error });
+  res.json(agentVisitRow(out));
+});
+app.delete('/api/agent-visits/:id', requireAdmin, (req, res) => {
+  const v = db.get('SELECT * FROM agent_visits WHERE id = ?', [req.params.id]);
+  if (v) deleteVisitPhotos(v);
+  db.run('DELETE FROM agent_visits WHERE id = ?', [req.params.id]);
   res.json({ ok: true });
 });
 
@@ -455,6 +613,11 @@ app.get('/api/photos/:key', (req, res) => {
     const reading = db.get('SELECT * FROM readings WHERE photo_key = ?', [req.params.key]);
     const me = db.get('SELECT * FROM residents WHERE id = ?', [s.resident_id]);
     if (!reading || !me || reading.unit_id !== me.unit_id) return res.status(403).json({ error: 'Sin acceso a esta foto' });
+  }
+  if (s.role === 'agent') {
+    const mine = db.all('SELECT photo_keys FROM agent_visits WHERE agent_id = ?', [s.agent_id]);
+    const ok = mine.some(v => { try { return JSON.parse(v.photo_keys || '[]').includes(req.params.key); } catch (e) { return false; } });
+    if (!ok) return res.status(403).json({ error: 'Sin acceso a esta foto' });
   }
   const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(a.data || '');
   if (!m) return res.status(415).json({ error: 'Formato de imagen no válido' });
@@ -644,6 +807,29 @@ app.post('/api/me/tickets', requireResident, (req, res) => {
   const out = saveTicket(req.body, req.resident);
   if (out.error) return res.status(400).json({ error: out.error });
   res.json(out);
+});
+
+// ---------------------------------------------------------- portal del agente
+// El agente entra con su código personal y solo ve los condominios que el
+// admin le asignó: registra sus visitas a plaza (bitácora) con fotos y puede
+// generar el reporte mensual de actividades de sus cuentas.
+app.get('/api/agent/me', requireAgent, (req, res) => {
+  const a = req.agent;
+  const visits = db.all(`SELECT av.*, c.name AS condo_name FROM agent_visits av JOIN condos c ON c.id = av.condo_id
+    WHERE av.agent_id = ? ORDER BY av.visited_at DESC, av.id DESC LIMIT 200`, [a.id]);
+  res.json({
+    agent: { id: a.id, name: a.name, role: a.role, phone: a.phone, email: a.email },
+    condos: agentCondos(a.id),
+    visits: visits.map(agentVisitRow),
+  });
+});
+app.post('/api/agent/visits', requireAgent, (req, res) => {
+  if (!agentHasCondo(req.agent.id, Number(req.body.condo_id))) {
+    return res.status(403).json({ error: 'Ese condominio no está asignado a tu cuenta' });
+  }
+  const out = saveAgentVisit(req.body, req.agent.id);
+  if (out.error) return res.status(400).json({ error: out.error });
+  res.json(agentVisitRow(out));
 });
 
 // ---------------------------------------------------------- conciliación bancaria
@@ -887,10 +1073,156 @@ app.delete('/api/reconciliation/:id', requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
+// ---------------------------------------------------------- reportes mensuales
+// Vistas HTML completas y listas para imprimir / guardar como PDF, generadas
+// con los datos reales de la base. Se abren en una pestaña nueva con el token
+// en la liga (getSession también acepta ?token=).
+const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const moneyFmt = (v) => '$' + Number(v || 0).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const sumBy = (rows, k) => rows.reduce((a, r) => a + Number(r[k] || 0), 0);
+function validPeriod(p) { return /^\d{4}-(0[1-9]|1[0-2])$/.test(String(p || '')); }
+function periodLabel(p) { const [y, m] = String(p).split('-'); return (MESES[Number(m) - 1] || '') + ' de ' + y; }
+function fmtDateTime(v) {
+  const s = String(v || '');
+  const d = s.slice(0, 10).split('-');
+  const fecha = d.length === 3 ? `${d[2]}/${d[1]}/${d[0]}` : s;
+  return s.length > 10 ? fecha + ' ' + s.slice(11, 16) : fecha;
+}
+function reportShell(title, condo, period, body) {
+  return `<!DOCTYPE html>
+<html lang="es"><head><meta charset="UTF-8"><title>${escHtml(title)} · ${escHtml(condo.name)} · ${escHtml(periodLabel(period))}</title>
+<style>
+  body { font-family: "Segoe UI", system-ui, sans-serif; color: #1f2733; margin: 28px; }
+  h1 { font-size: 20px; margin: 0 0 2px; } h2 { font-size: 15px; margin: 22px 0 8px; border-bottom: 2px solid #1e5aa8; padding-bottom: 4px; }
+  .sub { color: #6b7684; font-size: 13px; margin: 0 0 4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 8px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #d9dee6; vertical-align: top; }
+  th { color: #6b7684; font-size: 12px; } .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tr.total td { font-weight: 700; border-top: 2px solid #1f2733; }
+  .photos { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .photos img { width: 150px; height: 110px; object-fit: cover; border: 1px solid #d9dee6; border-radius: 6px; }
+  .stat { display: inline-block; background: #eef3fa; border-radius: 8px; padding: 10px 16px; margin: 0 8px 8px 0; }
+  .stat b { font-size: 19px; display: block; } .stat span { font-size: 12px; color: #6b7684; }
+  .muted { color: #6b7684; } @media print { body { margin: 12px; } .photos img { width: 130px; height: 95px; } }
+</style></head><body>
+<h1>PROMADIS · Administración Integral</h1>
+<p class="sub"><strong>${escHtml(title)}</strong> — ${escHtml(condo.name)}${condo.address ? ' · ' + escHtml(condo.address) : ''}</p>
+<p class="sub">Periodo: <strong>${escHtml(periodLabel(period))}</strong> · Generado el ${fmtDateTime(now().slice(0, 16).replace('T', ' '))}</p>
+${body}
+</body></html>`;
+}
+function activityReport(condo, period) {
+  const visits = db.all(`SELECT av.*, a.name AS agent_name, a.role AS agent_role FROM agent_visits av
+    JOIN agents a ON a.id = av.agent_id WHERE av.condo_id = ? AND substr(av.visited_at, 1, 7) = ?
+    ORDER BY av.visited_at ASC, av.id ASC`, [condo.id, period]);
+  for (const v of visits) {
+    v.photos = parsePhotoKeys(v.photo_keys).map(k => {
+      const a = db.get('SELECT data FROM assets WHERE key = ?', [k]);
+      return a ? a.data : null;
+    }).filter(Boolean);
+  }
+  const tOpen = db.get(`SELECT COUNT(*) c FROM tickets t JOIN units u ON u.id = t.unit_id WHERE u.condo_id = ? AND substr(t.created_at, 1, 7) = ?`, [condo.id, period]).c;
+  const tClosed = db.get(`SELECT COUNT(*) c FROM tickets t JOIN units u ON u.id = t.unit_id WHERE u.condo_id = ? AND t.status = 'cerrado' AND substr(t.updated_at, 1, 7) = ?`, [condo.id, period]).c;
+  const tPending = db.get(`SELECT COUNT(*) c FROM tickets t JOIN units u ON u.id = t.unit_id WHERE u.condo_id = ? AND t.status != 'cerrado'`, [condo.id]).c;
+  const announcements = db.all(`SELECT * FROM announcements WHERE (condo_id = ? OR condo_id IS NULL) AND substr(created_at, 1, 7) = ? ORDER BY id DESC`, [condo.id, period]);
+  const reservations = db.all(`SELECT r.*, u.label AS unit_label FROM reservations r LEFT JOIN units u ON u.id = r.unit_id
+    WHERE r.condo_id = ? AND substr(r.date, 1, 7) = ? ORDER BY r.date ASC, r.id ASC`, [condo.id, period]);
+  const resvByStatus = {};
+  for (const r of reservations) resvByStatus[r.status] = (resvByStatus[r.status] || 0) + 1;
+  const body = `
+<h2>Visitas del agente a la plaza (${visits.length})</h2>
+${visits.length ? `<table><tr><th>Fecha y hora</th><th>Agente</th><th>Actividad</th><th>Lo realizado</th></tr>
+${visits.map(v => `<tr><td style="white-space:nowrap">${escHtml(fmtDateTime(v.visited_at))}</td>
+  <td>${escHtml(v.agent_name)}${v.agent_role ? `<br><span class="muted">${escHtml(v.agent_role)}</span>` : ''}</td>
+  <td>${escHtml(v.activity_type)}</td>
+  <td>${escHtml(v.description)}${v.photos.length ? `<div class="photos">${v.photos.map(p => `<img src="${p}" alt="Evidencia de la visita">`).join('')}</div>` : ''}</td></tr>`).join('')}
+</table>` : '<p class="muted">No se registraron visitas del agente en este mes.</p>'}
+<h2>Resumen del mes</h2>
+<div>
+  <div class="stat"><b>${tOpen}</b><span>Tickets abiertos en el mes</span></div>
+  <div class="stat"><b>${tClosed}</b><span>Tickets cerrados en el mes</span></div>
+  <div class="stat"><b>${tPending}</b><span>Tickets sin cerrar a la fecha</span></div>
+  <div class="stat"><b>${announcements.length}</b><span>Anuncios publicados</span></div>
+  <div class="stat"><b>${reservations.length}</b><span>Reservaciones del mes</span></div>
+</div>
+<h2>Anuncios del mes (${announcements.length})</h2>
+${announcements.length ? announcements.map(a => `<p><strong>${escHtml(a.title)}</strong> <span class="muted">${escHtml(fmtDateTime(String(a.created_at).slice(0, 16).replace('T', ' ')))}</span><br>${escHtml(a.body)}</p>`).join('') : '<p class="muted">Sin anuncios en este mes.</p>'}
+<h2>Reservaciones del mes (${reservations.length})</h2>
+${reservations.length ? `<p class="muted">${Object.entries(resvByStatus).map(([s, n]) => `${escHtml(s.replace('_', ' '))}: ${n}`).join(' · ')}</p>
+<table><tr><th>Fecha</th><th>Área</th><th>Unidad</th><th>Horario</th><th>Estado</th></tr>
+${reservations.map(r => `<tr><td>${escHtml(fmtDateTime(r.date))}</td><td>${escHtml(r.area)}</td><td>${escHtml(r.unit_label || '')}</td><td>${escHtml(r.start_time)} – ${escHtml(r.end_time)}</td><td>${escHtml(r.status)}</td></tr>`).join('')}
+</table>` : '<p class="muted">Sin reservaciones en este mes.</p>'}`;
+  return reportShell('Reporte mensual de actividades', condo, period, body);
+}
+function financialReport(condo, period) {
+  const generated = db.all(`SELECT type, COUNT(*) n, COALESCE(SUM(amount), 0) total FROM charges WHERE condo_id = ? AND period = ? GROUP BY type ORDER BY type`, [condo.id, period]);
+  const collected = db.all(`SELECT ch.*, u.label AS unit_label FROM charges ch JOIN units u ON u.id = ch.unit_id
+    WHERE ch.condo_id = ? AND ch.status = 'pagado' AND substr(ch.paid_at, 1, 7) = ? ORDER BY ch.paid_at ASC, ch.id ASC`, [condo.id, period]);
+  const reconciled = db.all(`SELECT bm.*, u.label AS unit_label FROM bank_movements bm LEFT JOIN units u ON u.id = bm.assigned_unit_id
+    WHERE bm.condo_id = ? AND bm.status = 'asignado' AND substr(bm.date, 1, 7) = ? ORDER BY bm.date ASC, bm.id ASC`, [condo.id, period]);
+  const pending = db.all(`SELECT ch.*, u.label AS unit_label FROM charges ch JOIN units u ON u.id = ch.unit_id
+    WHERE ch.condo_id = ? AND ch.status = 'pendiente' AND ch.period <= ? ORDER BY ch.period ASC, u.label ASC`, [condo.id, period]);
+  const genTotal = sumBy(generated, 'total');
+  const colTotal = sumBy(collected, 'amount');
+  const recTotal = sumBy(reconciled, 'deposit');
+  const penTotal = sumBy(pending, 'amount');
+  const body = `
+<h2>Cargos generados en el mes</h2>
+${generated.length ? `<table><tr><th>Tipo</th><th class="num">Cargos</th><th class="num">Total</th></tr>
+${generated.map(g => `<tr><td>${escHtml(g.type)}</td><td class="num">${g.n}</td><td class="num">${moneyFmt(g.total)}</td></tr>`).join('')}
+<tr class="total"><td>Total generado</td><td class="num">${generated.reduce((a, g) => a + g.n, 0)}</td><td class="num">${moneyFmt(genTotal)}</td></tr></table>`
+  : '<p class="muted">No se generaron cargos con periodo de este mes.</p>'}
+<h2>Cobranza del mes — cargos pagados (${collected.length})</h2>
+${collected.length ? `<table><tr><th>Fecha de pago</th><th>Unidad</th><th>Concepto</th><th>Periodo</th><th>Método</th><th class="num">Monto</th></tr>
+${collected.map(c => `<tr><td>${escHtml(fmtDateTime(c.paid_at))}</td><td>${escHtml(c.unit_label)}</td><td>${escHtml(c.concept)} (${escHtml(c.type)})</td><td>${escHtml(c.period)}</td><td>${escHtml(c.paid_method)}</td><td class="num">${moneyFmt(c.amount)}</td></tr>`).join('')}
+<tr class="total"><td colspan="5">Total cobrado</td><td class="num">${moneyFmt(colTotal)}</td></tr></table>`
+  : '<p class="muted">No hay cargos marcados pagados en este mes.</p>'}
+<h2>Depósitos conciliados del mes (${reconciled.length})</h2>
+${reconciled.length ? `<table><tr><th>Fecha</th><th>Concepto en el estado de cuenta</th><th>Unidad asignada</th><th class="num">Depósito</th></tr>
+${reconciled.map(m => `<tr><td>${escHtml(fmtDateTime(m.date))}</td><td>${escHtml(m.concept)}</td><td>${escHtml(m.unit_label || '')}</td><td class="num">${moneyFmt(m.deposit)}</td></tr>`).join('')}
+<tr class="total"><td colspan="3">Total conciliado</td><td class="num">${moneyFmt(recTotal)}</td></tr></table>`
+  : '<p class="muted">No hay depósitos conciliados con fecha de este mes.</p>'}
+<h2>Pendientes al cierre del mes (${pending.length})</h2>
+<p class="muted">Cargos sin pagar de periodos hasta ${escHtml(periodLabel(period))}.</p>
+${pending.length ? `<table><tr><th>Periodo</th><th>Unidad</th><th>Concepto</th><th class="num">Monto</th></tr>
+${pending.map(c => `<tr><td>${escHtml(c.period)}</td><td>${escHtml(c.unit_label)}</td><td>${escHtml(c.concept)} (${escHtml(c.type)})</td><td class="num">${moneyFmt(c.amount)}</td></tr>`).join('')}
+<tr class="total"><td colspan="3">Total pendiente al cierre</td><td class="num">${moneyFmt(penTotal)}</td></tr></table>`
+  : '<p class="muted">No hay cargos pendientes al cierre del mes.</p>'}
+<h2>Totales del mes</h2>
+<div>
+  <div class="stat"><b>${moneyFmt(genTotal)}</b><span>Generado</span></div>
+  <div class="stat"><b>${moneyFmt(colTotal)}</b><span>Cobrado</span></div>
+  <div class="stat"><b>${moneyFmt(recTotal)}</b><span>Conciliado en banco</span></div>
+  <div class="stat"><b>${moneyFmt(penTotal)}</b><span>Pendiente al cierre</span></div>
+</div>`;
+  return reportShell('Reporte mensual financiero', condo, period, body);
+}
+function reportParams(req, res) {
+  const condo = db.get('SELECT * FROM condos WHERE id = ?', [req.query.condo_id]);
+  if (!condo) { res.status(404).json({ error: 'Condominio no encontrado' }); return null; }
+  const period = req.query.period || today().slice(0, 7);
+  if (!validPeriod(period)) { res.status(400).json({ error: 'Periodo no válido (usa AAAA-MM)' }); return null; }
+  return { condo, period };
+}
+app.get('/api/reports/activity', requireAdmin, (req, res) => {
+  const p = reportParams(req, res); if (!p) return;
+  res.type('html').send(activityReport(p.condo, p.period));
+});
+app.get('/api/reports/financial', requireAdmin, (req, res) => {
+  const p = reportParams(req, res); if (!p) return;
+  res.type('html').send(financialReport(p.condo, p.period));
+});
+app.get('/api/agent/reports/activity', requireAgent, (req, res) => {
+  const p = reportParams(req, res); if (!p) return;
+  if (!agentHasCondo(req.agent.id, p.condo.id)) return res.status(403).json({ error: 'Ese condominio no está asignado a tu cuenta' });
+  res.type('html').send(activityReport(p.condo, p.period));
+});
+
 // ---------------------------------------------------------- respaldo / importación
 // Pensado para la migración desde el Space: exporta todo en JSON (sin sesiones
 // ni la contraseña) y permite importar ese mismo formato en una base vacía.
-const EXPORT_TABLES = ['condos', 'units', 'residents', 'charges', 'readings', 'reservations', 'announcements', 'visits', 'tickets', 'feedback', 'assets', 'bank_movements'];
+const EXPORT_TABLES = ['condos', 'units', 'residents', 'agents', 'agent_condos', 'charges', 'readings', 'reservations', 'announcements', 'visits', 'agent_visits', 'tickets', 'feedback', 'assets', 'bank_movements'];
 app.get('/api/backup', requireAdmin, (req, res) => {
   const out = { app: 'promadis', version: 1, exported_at: now() };
   for (const t of EXPORT_TABLES) out[t] = db.all(`SELECT * FROM ${t}`);
@@ -907,10 +1239,10 @@ app.post('/api/import', requireAdmin, (req, res) => {
       counts[t] = 0;
       for (const row of rows) {
         const cols = Object.keys(row).filter(c => c !== 'id' || t === 'assets');
-        const keyCol = t === 'assets' ? 'key' : 'id';
-        const exists = t === 'assets'
-          ? db.get('SELECT key FROM assets WHERE key = ?', [row.key])
-          : db.get(`SELECT id FROM ${t} WHERE id = ?`, [row.id]);
+        let exists;
+        if (t === 'assets') exists = db.get('SELECT key FROM assets WHERE key = ?', [row.key]);
+        else if (t === 'agent_condos') exists = db.get('SELECT agent_id FROM agent_condos WHERE agent_id = ? AND condo_id = ?', [row.agent_id, row.condo_id]);
+        else exists = db.get(`SELECT id FROM ${t} WHERE id = ?`, [row.id]);
         if (exists) continue;
         const ph = cols.map(() => '?').join(', ');
         db.run(`INSERT INTO ${t} (${cols.join(', ')}) VALUES (${ph})`, cols.map(c => row[c]));

@@ -53,6 +53,30 @@ Jan la revisa antes de subirla al Droplet.**
   También se pueden ignorar/reactivar o eliminar movimientos. El
   residente ve su referencia **en grande** en «Datos de pago» de su
   portal, con la instrucción de usarla al transferir.
+- **Agentes y bitácora de visitas a plaza**: el personal de la
+  administradora. El admin crea agentes (nombre, puesto, teléfono, correo)
+  con **código personal de 8 caracteres** — igual que los residentes — y
+  les **asigna las cuentas** (condominios) que atienden. Cada agente tiene
+  su **portal propio** donde solo ve sus cuentas asignadas y registra sus
+  **visitas a la plaza**: fecha y hora, motivo/actividad (rondín,
+  supervisión, mantenimiento, cobranza, junta, otro), descripción de lo
+  realizado y **fotos de evidencia** (varias; se guardan como assets y solo
+  las pueden ver el admin y el agente dueño). El admin también puede
+  registrar visitas por un agente y consultar la bitácora completa con
+  filtros por cuenta y por agente, en la sección «Agentes». Ojo: esta
+  bitácora **no** es la pestaña «Visitas», que es la de invitados a las
+  unidades con código de acceso a caseta.
+- **Reportes mensuales imprimibles** (sección «Reportes mensuales» del
+  panel admin; se abren en pestaña nueva listos para imprimir o guardar
+  como PDF):
+  - **De actividades**, por condominio y mes: las visitas del agente del
+    mes (fecha, agente, motivo, descripción y fotos) más el resumen del
+    mes (tickets abiertos/cerrados, anuncios y reservaciones). El agente
+    también puede generarlo desde su portal, solo para sus cuentas.
+  - **Financiero**, por condominio y mes: cargos generados (por tipo),
+    cobranza del mes (pagados con fecha y método), depósitos conciliados
+    del mes (tabla de conciliación bancaria) y pendientes al cierre, con
+    totales.
 - **Respaldo e importación JSON** (`/api/backup`, `/api/import`) para la
   migración de datos.
 
@@ -93,8 +117,9 @@ viven en el Space `app-administracion-condominios`. Para migrarlos falta:
    ni se pidió la contraseña para esta preparación.
 2. **Convertir ese respaldo al formato de importación de esta app**
    (el JSON de `/api/import`: tablas `condos`, `units`, `residents`,
-   `charges`, `readings`, `reservations`, `announcements`, `visits`,
-   `tickets`, `feedback`, `assets`). Si el respaldo del Space no coincide
+   `agents`, `agent_condos`, `charges`, `readings`, `reservations`,
+   `announcements`, `visits`, `agent_visits`, `tickets`, `feedback`,
+   `assets`, `bank_movements`). Si el respaldo del Space no coincide
    campo a campo, se escribe un convertidor puntual en el momento de la
    migración.
 3. **Importar** desde el panel admin → Respaldo, y verificar conteos
@@ -112,6 +137,10 @@ viven en el Space `app-administracion-condominios`. Para migrarlos falta:
   en `/api/backup`); la columna `units.pay_ref` se agrega sola al
   arrancar si la base es de una versión anterior, y a las unidades sin
   referencia se les genera una automáticamente.
+- Las tablas `agents`, `agent_condos` y `agent_visits` (bitácora) y la
+  columna `sessions.agent_id` también se crean solas al arrancar si la
+  base es de una versión anterior, sin perder datos; las tres tablas van
+  incluidas en `/api/backup`.
 - Las sesiones viven en la tabla `sessions` (token aleatorio, expiración
   de 7 días); el frontend guarda el token en `localStorage`.
 - `/api/backup` no incluye sesiones ni la contraseña de administrador.
