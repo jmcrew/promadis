@@ -67,6 +67,7 @@ th { color: var(--muted); font-weight: 600; font-size: 12.5px; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 4px 12px; }
 .money { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .qr-img { width: 220px; height: 220px; border: 1px solid var(--line); border-radius: 10px; }
+.ref-big { font-size: 34px; font-weight: 700; letter-spacing: 3px; color: var(--accent-dark); }
 .thumb { width: 64px; height: 64px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); cursor: pointer; }
 .footer { text-align: center; color: var(--muted); font-size: 12.5px; padding: 18px; }
 

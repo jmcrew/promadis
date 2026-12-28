@@ -87,7 +87,7 @@ function unitOptions(sel = '', condoId = null) {
     .map(u => `<option value="${u.id}" ${String(sel) === String(u.id) ? 'selected' : ''}>${esc(u.condo_name ? u.condo_name + ' · ' : '')}${esc(u.label)}</option>`).join('');
 }
 function statusPill(status) {
-  const map = { pagado: 'ok', pendiente: 'warn', aprobada: 'ok', rechazada: 'bad', cancelada: 'bad', abierto: 'warn', en_proceso: 'warn', cerrado: 'ok', registrada: 'warn', ingresada: 'ok', activo: 'ok', inactivo: 'bad' };
+  const map = { pagado: 'ok', pendiente: 'warn', aprobada: 'ok', rechazada: 'bad', cancelada: 'bad', abierto: 'warn', en_proceso: 'warn', cerrado: 'ok', registrada: 'warn', ingresada: 'ok', activo: 'ok', inactivo: 'bad', sin_asignar: 'warn', asignado: 'ok', ignorado: '' };
   return `<span class="pill ${map[status] || ''}">${esc(String(status || '').replace('_', ' '))}</span>`;
 }
 async function enterAdmin() {
@@ -103,7 +103,7 @@ $('#adminNav').addEventListener('click', (e) => {
 });
 async function renderAdmin() {
   const el = $('#adminContent');
-  const fn = { resumen: aResumen, condominios: aCondominios, unidades: aUnidades, residentes: aResidentes, cargos: aCargos, lecturas: aLecturas, reservaciones: aReservaciones, anuncios: aAnuncios, visitas: aVisitas, tickets: aTickets, notas: aNotas, respaldo: aRespaldo }[adminSection];
+  const fn = { resumen: aResumen, condominios: aCondominios, unidades: aUnidades, residentes: aResidentes, cargos: aCargos, conciliacion: aConciliacion, lecturas: aLecturas, reservaciones: aReservaciones, anuncios: aAnuncios, visitas: aVisitas, tickets: aTickets, notas: aNotas, respaldo: aRespaldo }[adminSection];
   el.innerHTML = '<div class="panel">Cargando…</div>';
   try { await fn(el); } catch (err) { el.innerHTML = `<div class="panel"><p class="msg">${esc(err.message)}</p></div>`; }
 }
@@ -171,13 +171,17 @@ async function aUnidades(el) {
       <label>Tipo<select name="type"><option value="casa">Casa</option><option value="departamento">Departamento</option></select></label>
       <label>Cuota mensual (vacío = la del condominio)<input name="monthly_fee" type="number" step="0.01" min="0"></label>
       <label>Núm. de medidor<input name="meter_number"></label>
+      <label>Referencia de pago (vacío = automática)<input name="pay_ref" inputmode="numeric" maxlength="7" placeholder="6-7 dígitos"></label>
       <label>Notas<input name="notes"></label>
       <div><button class="btn btn-primary" type="submit">Agregar unidad</button></div>
-    </form><p class="msg" id="unitMsg"></p></div>
+    </form><p class="msg" id="unitMsg"></p>
+    <p class="muted">La referencia de pago es única por unidad: el residente la pone al transferir y con ella la conciliación bancaria identifica su depósito automáticamente. Para cambiarla, escribe la nueva aquí junto con el resto de los datos de la unidad y usa «Guardar referencia» en la tabla.</p></div>
     <div class="panel"><h3>Registradas</h3>
-    ${cache.units.length ? `<table><tr><th>Condominio</th><th>Unidad</th><th>Tipo</th><th>Cuota</th><th>Medidor</th><th></th></tr>
+    ${cache.units.length ? `<table><tr><th>Condominio</th><th>Unidad</th><th>Tipo</th><th>Cuota</th><th>Medidor</th><th>Referencia de pago</th><th></th></tr>
       ${cache.units.map(u => `<tr><td>${esc(u.condo_name)}</td><td><strong>${esc(u.label)}</strong></td><td>${esc(u.type)}</td>
       <td class="money">${u.monthly_fee == null ? '<span class="muted">del condominio</span>' : money(u.monthly_fee)}</td><td>${esc(u.meter_number)}</td>
+      <td><input class="ref-edit" data-ref-unit="${u.id}" value="${esc(u.pay_ref || '')}" size="8" maxlength="7" inputmode="numeric">
+      <button class="btn btn-small" data-save-ref="${u.id}">Guardar referencia</button></td>
       <td><button class="btn btn-small btn-danger" data-del-unit="${u.id}">Eliminar</button></td></tr>`).join('')}</table>`
       : '<p class="muted">Todavía no hay unidades.</p>'}</div>`;
   $('#unitForm').addEventListener('submit', async (e) => {
@@ -188,6 +192,15 @@ async function aUnidades(el) {
   $$('[data-del-unit]').forEach(b => b.addEventListener('click', async () => {
     if (!confirm('¿Eliminar esta unidad con sus residentes, cargos y lecturas?')) return;
     await api('/api/units/' + b.dataset.delUnit, { method: 'DELETE' }); renderAdmin();
+  }));
+  $$('[data-save-ref]').forEach(b => b.addEventListener('click', async () => {
+    const u = cache.units.find(x => String(x.id) === String(b.dataset.saveRef));
+    const input = $(`input[data-ref-unit="${b.dataset.saveRef}"]`);
+    if (!u || !input) return;
+    try {
+      await api('/api/units/' + u.id, { method: 'PUT', body: JSON.stringify({ label: u.label, type: u.type, monthly_fee: u.monthly_fee, meter_number: u.meter_number, notes: u.notes, pay_ref: input.value.trim() }) });
+      renderAdmin();
+    } catch (err) { $('#unitMsg').textContent = err.message; }
   }));
 }
 
@@ -283,6 +296,124 @@ async function aCargos(el) {
   $$('[data-del-charge]').forEach(b => b.addEventListener('click', async () => {
     if (!confirm('¿Eliminar este cargo?')) return;
     await api('/api/charges/' + b.dataset.delCharge, { method: 'DELETE' }); renderAdmin();
+  }));
+}
+
+function readFileAsBase64(input) {
+  return new Promise((resolve) => {
+    const f = input.files && input.files[0];
+    if (!f) return resolve(null);
+    const rd = new FileReader();
+    rd.onload = () => resolve({ name: f.name, b64: String(rd.result || '').split(',')[1] || '' });
+    rd.onerror = () => resolve(null);
+    rd.readAsDataURL(f);
+  });
+}
+
+let reconFilter = 'sin_asignar';
+async function aConciliacion(el) {
+  await refreshCache();
+  const movements = await api('/api/reconciliation');
+  const counts = { sin_asignar: 0, asignado: 0, ignorado: 0 };
+  movements.forEach(m => { counts[m.status] = (counts[m.status] || 0) + 1; });
+  const shown = movements.filter(m => reconFilter === 'todos' || m.status === reconFilter);
+  const unitsOf = (m) => cache.units.filter(u => !m.condo_id || String(u.condo_id) === String(m.condo_id));
+  const proposalHtml = (m) => {
+    if (m.status === 'asignado') {
+      let n = 0;
+      try { n = JSON.parse(m.assigned_charges || '[]').length; } catch (e) { n = 0; }
+      return `<span class="pill ok">Asignado</span> ${esc(m.assigned_unit_label || '')}${m.condo_name ? ` <span class="muted">(${esc(m.condo_name)})</span>` : ''}<br><span class="muted">${n} cargo(s) marcados pagados</span>`;
+    }
+    if (m.status === 'ignorado') return '<span class="muted">Ignorado por el administrador</span>';
+    if (!(m.deposit > 0)) return '<span class="muted">Es un retiro/cargo, no un pago de residente</span>';
+    const p = m.proposal;
+    if (!p) return '<span class="muted">Sin propuesta</span>';
+    if (p.type === 'referencia') return `<span class="pill ok">Por referencia</span> La referencia <code>${esc(p.pay_ref)}</code> es de <strong>${esc(p.unit_label)}</strong> <span class="muted">(${esc(p.condo_name)})</span>`;
+    if (p.type === 'monto') return `<span class="pill warn">Por monto</span> Hay cargo(s) pendiente(s) de este monto en: ${p.candidates.map(c => `<strong>${esc(c.unit_label)}</strong> <span class="muted">(${esc(c.condo_name)} · ${c.charges.map(ch => esc(ch.period)).join(', ')})</span>`).join(' · ')}`;
+    return '<span class="muted">Sin coincidencia automática; asigna la unidad manualmente</span>';
+  };
+  const defaultUnit = (m) => {
+    if (m.proposal && m.proposal.type === 'referencia') return m.proposal.unit_id;
+    if (m.proposal && m.proposal.type === 'monto' && m.proposal.candidates.length === 1) return m.proposal.candidates[0].unit_id;
+    return '';
+  };
+  el.innerHTML = `<div class="panel"><h2>Conciliación bancaria</h2>
+    <p class="muted">Sube el estado de cuenta del banco (CSV o Excel) y la app identifica quién pagó cada depósito: primero busca la <strong>referencia de pago</strong> de la unidad en el concepto, y si no viene, propone las unidades con cargos pendientes de ese mismo monto. Tú confirmas cada asignación.</p>
+    <form id="importForm" class="form-grid">
+      <label>Condominio (cuenta del estado)<select name="condo_id">${condoOptions()}</select></label>
+      <label>Archivo del estado de cuenta (CSV o .xlsx)<input type="file" id="stmtFile" accept=".csv,.xlsx,.txt"></label>
+      <label style="grid-column:1/-1">…o pega aquí el texto del estado de cuenta<textarea name="text" placeholder="Fecha, Concepto, Depósito, Saldo&#10;05/01/2026, SPEI Casa 12 ref 4839201, 1500.00, 20150.00"></textarea></label>
+      <div><button class="btn btn-primary" type="submit">Importar movimientos</button></div>
+    </form><p class="msg" id="reconMsg"></p></div>
+    <div class="panel"><h3>Movimientos importados</h3>
+    <div class="toolbar">
+      <label>Ver <select id="reconFilterSel">
+        <option value="sin_asignar" ${reconFilter === 'sin_asignar' ? 'selected' : ''}>Sin asignar (${counts.sin_asignar})</option>
+        <option value="asignado" ${reconFilter === 'asignado' ? 'selected' : ''}>Asignados (${counts.asignado})</option>
+        <option value="ignorado" ${reconFilter === 'ignorado' ? 'selected' : ''}>Ignorados (${counts.ignorado})</option>
+        <option value="todos" ${reconFilter === 'todos' ? 'selected' : ''}>Todos (${movements.length})</option>
+      </select></label>
+    </div>
+    ${shown.length ? `<table><tr><th>Fecha</th><th>Concepto</th><th>Depósito</th><th>Retiro</th><th>Estado</th><th>Propuesta / asignación</th><th>Acción</th></tr>
+      ${shown.map(m => `<tr>
+        <td>${fmtDate(m.date)}</td>
+        <td>${esc(m.concept)}${m.condo_name ? `<br><span class="muted">${esc(m.condo_name)}</span>` : ''}</td>
+        <td class="money">${m.deposit > 0 ? money(m.deposit) : '—'}</td>
+        <td class="money">${m.withdrawal > 0 ? money(m.withdrawal) : '—'}</td>
+        <td>${statusPill(m.status)}</td>
+        <td>${proposalHtml(m)}</td>
+        <td>${m.status === 'sin_asignar' && m.deposit > 0 ? `<div class="row-actions">
+            <select data-assign-unit="${m.id}">${unitsOf(m).map(u => `<option value="${u.id}" ${String(defaultUnit(m)) === String(u.id) ? 'selected' : ''}>${esc(u.condo_name ? u.condo_name + ' · ' : '')}${esc(u.label)}</option>`).join('')}</select>
+            <button class="btn btn-small" data-assign="${m.id}">Confirmar</button>
+            <button class="btn btn-small" data-ignore="${m.id}">Ignorar</button>
+            <button class="btn btn-small btn-danger" data-del-mov="${m.id}">Eliminar</button></div>`
+          : m.status === 'asignado' ? `<div class="row-actions"><button class="btn btn-small" data-unassign="${m.id}">Deshacer asignación</button></div>`
+          : m.status === 'ignorado' ? `<div class="row-actions"><button class="btn btn-small" data-unignore="${m.id}">Reactivar</button>
+            <button class="btn btn-small btn-danger" data-del-mov="${m.id}">Eliminar</button></div>`
+          : `<div class="row-actions"><button class="btn btn-small" data-ignore="${m.id}">Ignorar</button>
+            <button class="btn btn-small btn-danger" data-del-mov="${m.id}">Eliminar</button></div>`}</td>
+      </tr>`).join('')}</table>`
+      : '<p class="muted">No hay movimientos en esta vista. Importa un estado de cuenta arriba.</p>'}</div>`;
+  $('#importForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const d = formData(e.target);
+    const body = { condo_id: d.condo_id || null };
+    const file = await readFileAsBase64($('#stmtFile'));
+    if (file) { body.filename = file.name; body.data_base64 = file.b64; }
+    else if (d.text && d.text.trim()) { body.text = d.text; }
+    else { $('#reconMsg').textContent = 'Elige un archivo o pega el texto del estado de cuenta'; return; }
+    try {
+      const r = await api('/api/reconciliation/import', { method: 'POST', body: JSON.stringify(body) });
+      reconFilter = 'sin_asignar';
+      $('#reconMsg').textContent = `Importados nuevos: ${r.inserted} · duplicados omitidos: ${r.duplicates} · movimientos leídos: ${r.total}`;
+      $('#reconMsg').className = 'msg ok';
+      setTimeout(renderAdmin, 1000);
+    } catch (err) { $('#reconMsg').textContent = err.message; }
+  });
+  $('#reconFilterSel').addEventListener('change', (e) => { reconFilter = e.target.value; renderAdmin(); });
+  $$('[data-assign]').forEach(b => b.addEventListener('click', async () => {
+    const sel = $(`select[data-assign-unit="${b.dataset.assign}"]`);
+    if (!sel || !sel.value) return;
+    try {
+      const r = await api('/api/reconciliation/' + b.dataset.assign + '/assign', { method: 'POST', body: JSON.stringify({ unit_id: sel.value }) });
+      alert(`Asignado. Se marcaron pagados ${r.paid_charges.length} cargo(s) por ${money(r.applied)}.${r.leftover > 0 ? ' Sobraron ' + money(r.leftover) + ' sin aplicar (la unidad no tenía más cargos que lo cubrieran).' : ''}`);
+      renderAdmin();
+    } catch (err) { alert(err.message); }
+  }));
+  $$('[data-unassign]').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('¿Deshacer la asignación? Los cargos pagados con este depósito regresan a pendientes.')) return;
+    try { await api('/api/reconciliation/' + b.dataset.unassign + '/unassign', { method: 'POST', body: '{}' }); renderAdmin(); }
+    catch (err) { alert(err.message); }
+  }));
+  $$('[data-ignore]').forEach(b => b.addEventListener('click', async () => {
+    await api('/api/reconciliation/' + b.dataset.ignore + '/ignore', { method: 'POST', body: '{}' }); renderAdmin();
+  }));
+  $$('[data-unignore]').forEach(b => b.addEventListener('click', async () => {
+    await api('/api/reconciliation/' + b.dataset.unignore + '/unignore', { method: 'POST', body: '{}' }); renderAdmin();
+  }));
+  $$('[data-del-mov]').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('¿Eliminar este movimiento importado?')) return;
+    await api('/api/reconciliation/' + b.dataset.delMov, { method: 'DELETE' }); renderAdmin();
   }));
 }
 
@@ -515,6 +646,7 @@ async function renderResident() {
       <div class="stat"><div class="num money">${money(m.balance)}</div><div class="lbl">Saldo pendiente</div></div>
       <div class="stat"><div class="num">${m.charges.filter(c => c.status === 'pendiente').length}</div><div class="lbl">Cargos pendientes</div></div>
       <div class="stat"><div class="num">${m.readings.length && m.readings[0].consumption != null ? m.readings[0].consumption + ' m³' : '—'}</div><div class="lbl">Último consumo de agua</div></div>
+      <div class="stat"><div class="num">${esc(m.unit ? m.unit.pay_ref || '—' : '—')}</div><div class="lbl">Mi referencia de pago</div></div>
     </div></div>`;
   if (residentSection === 'inicio') { el.innerHTML = head + rAnunciosHtml(m) ; return; }
   if (residentSection === 'cargos') {
@@ -551,17 +683,27 @@ async function renderResident() {
     return;
   }
   if (residentSection === 'pago') {
-    el.innerHTML = head + `<div class="panel"><h3>Datos de pago de mi asociación</h3><div id="payBox">Cargando…</div></div>`;
+    el.innerHTML = head + `<div class="panel"><h3>Datos de pago de mi asociación</h3>
+      ${m.unit && m.unit.pay_ref ? `<div class="stat" style="margin-bottom:12px">
+        <div class="lbl">Tu referencia de pago — úsala al transferir</div>
+        <div class="ref-big">${esc(m.unit.pay_ref)}</div>
+        <p class="muted" style="margin:6px 0 0">Escribe esta referencia en el campo «referencia» o «concepto» de tu transferencia SPEI/CoDi. Con ella tu pago se identifica automáticamente y se aplica a tu saldo; sin ella, la administración tiene que adivinar de quién es el depósito.</p>
+      </div>` : ''}
+      <div id="payBox">Cargando…</div></div>`;
     try {
-      const q = await api('/api/payment-qr/' + m.condo.id + (m.balance > 0 ? '?amount=' + m.balance + '&concept=' + encodeURIComponent('Pago de saldo · ' + m.unit.label) : ''));
+      const params = new URLSearchParams();
+      if (m.balance > 0) { params.set('amount', m.balance); params.set('concept', 'Pago de saldo · ' + m.unit.label); }
+      if (m.unit && m.unit.pay_ref) params.set('ref', m.unit.pay_ref);
+      const q = await api('/api/payment-qr/' + m.condo.id + (params.toString() ? '?' + params.toString() : ''));
       $('#payBox').innerHTML = `<div class="grid" style="align-items:start">
         <div>
           <p><strong>Beneficiario:</strong> ${esc(q.condo.account_holder || q.condo.name)}<br>
           <strong>Banco:</strong> ${esc(q.condo.bank_name || '')}<br>
           <strong>CLABE:</strong> ${esc(q.condo.clabe || '')}<br>
           ${q.condo.bank_account ? `<strong>Cuenta:</strong> ${esc(q.condo.bank_account)}<br>` : ''}
+          ${q.pay_ref ? `<strong>Referencia:</strong> ${esc(q.pay_ref)}<br>` : ''}
           ${m.balance > 0 ? `<strong>Saldo a pagar:</strong> <span class="money">${money(m.balance)}</span>` : '<strong>Estás al corriente.</strong>'}</p>
-          <p class="muted">Paga por SPEI o CoDi a la cuenta de la asociación con los datos de arriba.</p>
+          <p class="muted">Paga por SPEI o CoDi a la cuenta de la asociación con los datos de arriba, poniendo tu referencia de pago.</p>
         </div>
         <div>${q.qr ? `<img class="qr-img" src="${q.qr}" alt="QR de pago">` : '<p class="muted">QR no disponible.</p>'}</div>
       </div>`;
