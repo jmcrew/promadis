@@ -12,7 +12,9 @@ Jan la revisa antes de subirla al Droplet.**
 - **Condominios**: alta/edición/baja, con datos bancarios de la asociación
   (banco, beneficiario, CLABE, cuenta) para pagos SPEI/CoDi y cuota mensual
   por defecto.
-- **Unidades**: casa/departamento, cuota propia opcional, número de medidor.
+- **Unidades**: casa/departamento, cuota propia opcional, número de medidor
+  y **referencia de pago** única por unidad (numérica, 6-7 dígitos, se
+  genera sola y el admin la puede cambiar desde la tabla de Unidades).
 - **Residentes**: propietario/inquilino, con **código personal de acceso de
   8 caracteres** (se genera solo o se captura; se puede regenerar).
 - **Cargos/cuotas**: tipos cuota, agua y extraordinario; **generación
@@ -35,7 +37,22 @@ Jan la revisa antes de subirla al Droplet.**
   registrar visita y abrir un ticket.
 - **QR de pago**: endpoint `/api/payment-qr/:condoId` que devuelve los
   datos bancarios de la asociación y un QR (PNG) con beneficiario, banco,
-  CLABE y, si se pide, monto y concepto.
+  CLABE y, si se pide, monto, concepto y la **referencia de pago** de la
+  unidad (para el residente entra sola en el payload).
+- **Conciliación bancaria** (sección «Conciliación» del panel admin):
+  el admin sube el estado de cuenta en **CSV o Excel (.xlsx)** — o pega
+  el texto — y la app guarda los movimientos sin duplicar los ya
+  importados (huella por fecha + monto + concepto + saldo). Cada depósito
+  se identifica solo: **(a)** si el concepto trae la referencia de pago de
+  una unidad, la coincidencia es con esa unidad; **(b)** si no, propone
+  las unidades con cargos pendientes de ese monto exacto. El admin
+  confirma o reasigna a mano; al confirmar, los cargos pendientes de la
+  unidad se marcan **pagados** (fecha = la del depósito, método
+  «transferencia») del más antiguo al más nuevo hasta cubrir el monto, y
+  la asignación se puede **deshacer** (los cargos regresan a pendientes).
+  También se pueden ignorar/reactivar o eliminar movimientos. El
+  residente ve su referencia **en grande** en «Datos de pago» de su
+  portal, con la instrucción de usarla al transferir.
 - **Respaldo e importación JSON** (`/api/backup`, `/api/import`) para la
   migración de datos.
 
@@ -89,7 +106,12 @@ viven en el Space `app-administracion-condominios`. Para migrarlos falta:
 
 ## Notas técnicas
 
-- Dependencias: solo `express` y `qrcode` (para el QR de pago).
+- Dependencias: `express`, `qrcode` (QR de pago) y `xlsx` (leer los
+  estados de cuenta en Excel de la conciliación).
+- La tabla `bank_movements` guarda los movimientos importados (incluida
+  en `/api/backup`); la columna `units.pay_ref` se agrega sola al
+  arrancar si la base es de una versión anterior, y a las unidades sin
+  referencia se les genera una automáticamente.
 - Las sesiones viven en la tabla `sessions` (token aleatorio, expiración
   de 7 días); el frontend guarda el token en `localStorage`.
 - `/api/backup` no incluye sesiones ni la contraseña de administrador.

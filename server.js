@@ -48,6 +48,18 @@ CREATE TABLE IF NOT EXISTS units (
   condo_id INTEGER NOT NULL, label TEXT NOT NULL,
   type TEXT DEFAULT 'casa', monthly_fee REAL,
   meter_number TEXT DEFAULT '', notes TEXT DEFAULT '',
+  pay_ref TEXT DEFAULT '',
+  created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS bank_movements (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  condo_id INTEGER,
+  date TEXT NOT NULL, concept TEXT DEFAULT '',
+  deposit REAL DEFAULT 0, withdrawal REAL DEFAULT 0, balance REAL,
+  fingerprint TEXT UNIQUE NOT NULL,
+  status TEXT DEFAULT 'sin_asignar',
+  assigned_unit_id INTEGER, assigned_charges TEXT DEFAULT '',
+  source TEXT DEFAULT '',
   created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS residents (
@@ -107,6 +119,13 @@ CREATE TABLE IF NOT EXISTS assets (key TEXT PRIMARY KEY, data TEXT NOT NULL, kin
 `;
 db.exec(SCHEMA);
 
+// Migraciones suaves para bases creadas antes de la conciliación bancaria
+function ensureColumn(table, col, ddl) {
+  const cols = db.all(`PRAGMA table_info(${table})`).map(r => r.name);
+  if (!cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+}
+ensureColumn('units', 'pay_ref', "pay_ref TEXT DEFAULT ''");
+
 // ---------------------------------------------------------------- helpers
 const now = () => new Date().toISOString();
 const today = () => new Date().toISOString().slice(0, 10);
@@ -120,6 +139,26 @@ function genCode(len = 8) {
         !db.get('SELECT id FROM visits WHERE access_code = ?', [c])) return c;
   }
   throw new Error('No se pudo generar código único');
+}
+// Referencia de pago por unidad: numérica, 6-7 dígitos, única. El residente la
+// pone al transferir y así el depósito se identifica solo en el estado de cuenta.
+function genPayRef() {
+  for (let tries = 0; tries < 100; tries++) {
+    const ref = String(Math.floor(100000 + Math.random() * 9900000)); // 100000..9999999
+    if (!db.get('SELECT id FROM units WHERE pay_ref = ?', [ref])) return ref;
+  }
+  throw new Error('No se pudo generar referencia única');
+}
+function validatePayRef(ref, excludeUnitId) {
+  const v = String(ref || '').trim();
+  if (!/^\d{6,7}$/.test(v)) return 'La referencia debe ser numérica de 6 o 7 dígitos';
+  const dup = db.get('SELECT id FROM units WHERE pay_ref = ?', [v]);
+  if (dup && String(dup.id) !== String(excludeUnitId || '')) return 'Esa referencia ya la usa otra unidad';
+  return null;
+}
+// Unidades creadas antes de este módulo: generarles su referencia
+for (const u of db.all("SELECT id FROM units WHERE pay_ref IS NULL OR pay_ref = ''")) {
+  db.run('UPDATE units SET pay_ref = ? WHERE id = ?', [genPayRef(), u.id]);
 }
 function hashPassword(pw) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -263,14 +302,22 @@ app.get('/api/units', requireAdmin, (req, res) => {
 app.post('/api/units', requireAdmin, (req, res) => {
   const b = req.body;
   if (!b.condo_id || !b.label) return res.status(400).json({ error: 'Faltan condominio o número de unidad' });
-  const r = db.run(`INSERT INTO units (condo_id, label, type, monthly_fee, meter_number, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-    [b.condo_id, b.label, b.type || 'casa', b.monthly_fee === '' || b.monthly_fee == null ? null : Number(b.monthly_fee), b.meter_number || '', b.notes || '', now()]);
+  let payRef = String(b.pay_ref || '').trim();
+  if (payRef) { const err = validatePayRef(payRef, null); if (err) return res.status(400).json({ error: err }); }
+  else payRef = genPayRef();
+  const r = db.run(`INSERT INTO units (condo_id, label, type, monthly_fee, meter_number, notes, pay_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    [b.condo_id, b.label, b.type || 'casa', b.monthly_fee === '' || b.monthly_fee == null ? null : Number(b.monthly_fee), b.meter_number || '', b.notes || '', payRef, now()]);
   res.json(db.get('SELECT * FROM units WHERE id = ?', [r.lastID]));
 });
 app.put('/api/units/:id', requireAdmin, (req, res) => {
   const b = req.body;
-  db.run(`UPDATE units SET label = ?, type = ?, monthly_fee = ?, meter_number = ?, notes = ? WHERE id = ?`,
-    [b.label, b.type || 'casa', b.monthly_fee === '' || b.monthly_fee == null ? null : Number(b.monthly_fee), b.meter_number || '', b.notes || '', req.params.id]);
+  const current = db.get('SELECT * FROM units WHERE id = ?', [req.params.id]);
+  if (!current) return res.status(404).json({ error: 'Unidad no encontrada' });
+  let payRef = String(b.pay_ref ?? current.pay_ref ?? '').trim();
+  if (payRef) { const err = validatePayRef(payRef, req.params.id); if (err) return res.status(400).json({ error: err }); }
+  else payRef = genPayRef();
+  db.run(`UPDATE units SET label = ?, type = ?, monthly_fee = ?, meter_number = ?, notes = ?, pay_ref = ? WHERE id = ?`,
+    [b.label, b.type || 'casa', b.monthly_fee === '' || b.monthly_fee == null ? null : Number(b.monthly_fee), b.meter_number || '', b.notes || '', payRef, req.params.id]);
   res.json(db.get('SELECT * FROM units WHERE id = ?', [req.params.id]));
 });
 app.delete('/api/units/:id', requireAdmin, (req, res) => {
@@ -534,12 +581,14 @@ app.get('/api/payment-qr/:condoId', async (req, res) => {
   if (!s) return res.status(401).json({ error: 'Sesión requerida' });
   const condo = db.get('SELECT * FROM condos WHERE id = ?', [req.params.condoId]);
   if (!condo) return res.status(404).json({ error: 'Condominio no encontrado' });
+  let myUnit = null;
   if (s.role === 'resident') {
     const me = db.get('SELECT * FROM residents WHERE id = ?', [s.resident_id]);
-    const unit = me && db.get('SELECT * FROM units WHERE id = ?', [me.unit_id]);
-    if (!unit || unit.condo_id !== condo.id) return res.status(403).json({ error: 'Sin acceso a este condominio' });
+    myUnit = me && db.get('SELECT * FROM units WHERE id = ?', [me.unit_id]);
+    if (!myUnit || myUnit.condo_id !== condo.id) return res.status(403).json({ error: 'Sin acceso a este condominio' });
   }
   const amount = req.query.amount ? Number(req.query.amount) : null;
+  const payRef = String(req.query.ref || (myUnit ? myUnit.pay_ref : '') || '').trim();
   const payload = [
     'Pago PROMADIS',
     'Beneficiario: ' + (condo.account_holder || condo.name),
@@ -548,13 +597,14 @@ app.get('/api/payment-qr/:condoId', async (req, res) => {
     condo.bank_account ? 'Cuenta: ' + condo.bank_account : '',
     amount ? 'Monto: $' + amount.toFixed(2) : '',
     req.query.concept ? 'Concepto: ' + req.query.concept : '',
+    payRef ? 'Referencia: ' + payRef : '',
   ].filter(Boolean).join('\n');
   let qr = null;
   try {
     const QRCode = require('qrcode');
     qr = await QRCode.toDataURL(payload, { width: 320, margin: 2 });
   } catch (e) { qr = null; }
-  res.json({ condo: { id: condo.id, name: condo.name, bank_name: condo.bank_name, account_holder: condo.account_holder, clabe: condo.clabe, bank_account: condo.bank_account }, payload, qr });
+  res.json({ condo: { id: condo.id, name: condo.name, bank_name: condo.bank_name, account_holder: condo.account_holder, clabe: condo.clabe, bank_account: condo.bank_account }, pay_ref: payRef || null, payload, qr });
 });
 
 // ---------------------------------------------------------- portal del residente
@@ -596,10 +646,251 @@ app.post('/api/me/tickets', requireResident, (req, res) => {
   res.json(out);
 });
 
+// ---------------------------------------------------------- conciliación bancaria
+// El admin sube el estado de cuenta (CSV o Excel, o pega el texto) y la app
+// identifica quién pagó cada depósito: primero por la referencia de pago de la
+// unidad dentro del concepto, y si no trae referencia, por cargos pendientes
+// del mismo monto exacto. El admin confirma, reasigna o ignora cada depósito.
+function normText(s) {
+  return String(s ?? '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+}
+function parseMoney(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') return isFinite(v) ? v : null;
+  let s = String(v).trim();
+  if (!s) return null;
+  let neg = false;
+  if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1); }
+  s = s.replace(/[$\s]/g, '').replace(/,/g, '');
+  if (/-$/.test(s)) { neg = true; s = s.slice(0, -1); }
+  const n = parseFloat(s);
+  if (isNaN(n)) return null;
+  return neg ? -n : n;
+}
+function parseStmtDate(v) {
+  if (v == null || v === '') return null;
+  if (v instanceof Date) return isNaN(v) ? null : v.toISOString().slice(0, 10);
+  if (typeof v === 'number' && v > 20000 && v < 80000) { // serial de fecha de Excel
+    const d = new Date(Math.round((v - 25569) * 86400 * 1000));
+    return isNaN(d) ? null : d.toISOString().slice(0, 10);
+  }
+  const s = String(v).trim();
+  let m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  m = /^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})/.exec(s);
+  if (m) {
+    let a = Number(m[1]), b = Number(m[2]), y = m[3];
+    if (y.length === 2) y = '20' + y;
+    const d = a > 12 ? b : a, mo = a > 12 ? a : b; // en México: día/mes/año
+    return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  }
+  const d = new Date(s);
+  return isNaN(d) ? null : d.toISOString().slice(0, 10);
+}
+function parseCsvText(text) {
+  const clean = String(text || '').replace(/^﻿/, '');
+  const firstLine = clean.split(/\r?\n/).find(l => l.trim()) || '';
+  const delim = [';', '\t', ','].map(d => [d, firstLine.split(d).length]).sort((a, b) => b[1] - a[1])[0][0];
+  const rows = [];
+  let row = [], cell = '', inQ = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQ) {
+      if (ch === '"') { if (clean[i + 1] === '"') { cell += '"'; i++; } else inQ = false; }
+      else cell += ch;
+    } else if (ch === '"') inQ = true;
+    else if (ch === delim) { row.push(cell); cell = ''; }
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && clean[i + 1] === '\n') i++;
+      row.push(cell); cell = '';
+      rows.push(row); row = [];
+    } else cell += ch;
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter(r => r.some(c => String(c).trim() !== ''));
+}
+const STMT_COLS = [
+  ['date', ['fecha', 'date', 'dia', 'fechaoperacion', 'fechamovimiento', 'fechadetransaccion']],
+  ['concept', ['concepto', 'descripcion', 'detalle', 'movimiento', 'description', 'concept', 'nombredelmovimiento']],
+  ['ref', ['referencia', 'referencianumerica', 'folio']],
+  ['deposit', ['deposito', 'depositos', 'abono', 'abonos', 'importeabono', 'credito', 'creditos', 'haber', 'ingreso', 'ingresos', 'deposit']],
+  ['withdrawal', ['retiro', 'retiros', 'cargo', 'cargos', 'importecargo', 'debito', 'debitos', 'debe', 'egreso', 'egresos', 'withdrawal']],
+  ['amount', ['monto', 'importe', 'cantidad', 'valor', 'amount']],
+  ['balance', ['saldo', 'balance']],
+];
+function mapStmtHeader(row) {
+  const map = {};
+  row.forEach((cell, i) => {
+    const n = normText(cell);
+    if (!n) return;
+    for (const [key, words] of STMT_COLS) {
+      if (map[key] != null) continue;
+      if (words.some(w => n === w || n.startsWith(w))) { map[key] = i; break; }
+    }
+  });
+  return map;
+}
+function rowsToMovements(rows) {
+  let hi = -1, map = null;
+  for (let i = 0; i < Math.min(rows.length, 10); i++) {
+    const m = mapStmtHeader(rows[i]);
+    if (m.date != null && (m.concept != null || m.deposit != null || m.amount != null)) { hi = i; map = m; break; }
+  }
+  if (hi < 0) return { error: 'No se encontró la fila de encabezados del estado de cuenta (se buscan columnas de fecha, concepto y depósito/abono).' };
+  const out = [];
+  for (let i = hi + 1; i < rows.length; i++) {
+    const r = rows[i];
+    const date = parseStmtDate(r[map.date]);
+    if (!date) continue;
+    let concept = map.concept != null ? String(r[map.concept] ?? '').trim() : '';
+    if (map.ref != null && r[map.ref]) concept = (concept + ' ' + String(r[map.ref]).trim()).trim();
+    let deposit = map.deposit != null ? parseMoney(r[map.deposit]) : null;
+    let withdrawal = map.withdrawal != null ? parseMoney(r[map.withdrawal]) : null;
+    if (deposit == null && withdrawal == null && map.amount != null) {
+      const a = parseMoney(r[map.amount]);
+      if (a != null) { if (a >= 0) deposit = a; else withdrawal = -a; }
+    }
+    deposit = Math.abs(deposit || 0); withdrawal = Math.abs(withdrawal || 0);
+    if (!deposit && !withdrawal) continue;
+    const balance = map.balance != null ? parseMoney(r[map.balance]) : null;
+    out.push({ date, concept, deposit, withdrawal, balance });
+  }
+  return { movements: out };
+}
+app.post('/api/reconciliation/import', requireAdmin, (req, res) => {
+  const b = req.body;
+  let rows = null;
+  const source = b.filename || 'texto pegado';
+  try {
+    if (b.data_base64) {
+      const buf = Buffer.from(b.data_base64, 'base64');
+      if (buf[0] === 0x50 && buf[1] === 0x4B) { // firma ZIP = archivo .xlsx
+        const XLSX = require('xlsx');
+        const wb = XLSX.read(buf, { type: 'buffer', cellDates: true });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: '' });
+      } else {
+        rows = parseCsvText(buf.toString('utf8'));
+      }
+    } else if (b.text) {
+      rows = parseCsvText(b.text);
+    }
+  } catch (e) {
+    return res.status(400).json({ error: 'No se pudo leer el archivo: ' + e.message });
+  }
+  if (!rows) return res.status(400).json({ error: 'Sube un archivo CSV o Excel, o pega el texto del estado de cuenta' });
+  const parsed = rowsToMovements(rows);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const condoId = b.condo_id ? Number(b.condo_id) : null;
+  let inserted = 0, duplicates = 0;
+  for (const mv of parsed.movements) {
+    const fp = crypto.createHash('sha256')
+      .update([condoId || '', mv.date, mv.deposit - mv.withdrawal, mv.concept.toLowerCase(), mv.balance ?? ''].join('|'))
+      .digest('hex');
+    if (db.get('SELECT id FROM bank_movements WHERE fingerprint = ?', [fp])) { duplicates++; continue; }
+    db.run(`INSERT INTO bank_movements (condo_id, date, concept, deposit, withdrawal, balance, fingerprint, status, source, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'sin_asignar', ?, ?)`,
+      [condoId, mv.date, mv.concept, mv.deposit, mv.withdrawal, mv.balance, fp, source, now()]);
+    inserted++;
+  }
+  res.json({ ok: true, inserted, duplicates, total: parsed.movements.length });
+});
+function movementProposal(mv) {
+  if (mv.status !== 'sin_asignar' || !(mv.deposit > 0)) return null;
+  // (a) La referencia de pago de una unidad aparece en el concepto
+  for (const d of (mv.concept.match(/\d{4,}/g) || [])) {
+    const u = db.get(`SELECT u.*, c.name AS condo_name FROM units u JOIN condos c ON c.id = u.condo_id
+      WHERE u.pay_ref = ? ${mv.condo_id ? 'AND u.condo_id = ?' : ''}`, mv.condo_id ? [d, mv.condo_id] : [d]);
+    if (u) return { type: 'referencia', unit_id: u.id, unit_label: u.label, condo_name: u.condo_name, pay_ref: u.pay_ref };
+  }
+  // (b) Cargos pendientes del monto exacto
+  const rows = db.all(`SELECT ch.id, ch.unit_id, ch.period, ch.concept, u.label AS unit_label, c.name AS condo_name
+    FROM charges ch JOIN units u ON u.id = ch.unit_id JOIN condos c ON c.id = u.condo_id
+    WHERE ch.status = 'pendiente' AND ABS(ch.amount - ?) < 0.005 ${mv.condo_id ? 'AND ch.condo_id = ?' : ''} ORDER BY ch.period, ch.id`,
+    mv.condo_id ? [mv.deposit, mv.condo_id] : [mv.deposit]);
+  if (!rows.length) return { type: 'sin_coincidencia' };
+  const byUnit = {};
+  for (const r of rows) {
+    (byUnit[r.unit_id] = byUnit[r.unit_id] || { unit_id: r.unit_id, unit_label: r.unit_label, condo_name: r.condo_name, charges: [] })
+      .charges.push({ id: r.id, period: r.period, concept: r.concept });
+  }
+  return { type: 'monto', candidates: Object.values(byUnit) };
+}
+app.get('/api/reconciliation', requireAdmin, (req, res) => {
+  const where = [], p = [];
+  if (req.query.condo_id) { where.push('bm.condo_id = ?'); p.push(req.query.condo_id); }
+  if (req.query.status) { where.push('bm.status = ?'); p.push(req.query.status); }
+  const q = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const rows = db.all(`SELECT bm.*, u.label AS assigned_unit_label, c.name AS condo_name FROM bank_movements bm
+    LEFT JOIN units u ON u.id = bm.assigned_unit_id LEFT JOIN condos c ON c.id = bm.condo_id ${q}
+    ORDER BY bm.date DESC, bm.id DESC LIMIT 1000`, p);
+  res.json(rows.map(mv => ({ ...mv, proposal: movementProposal(mv) })));
+});
+app.post('/api/reconciliation/:id/assign', requireAdmin, (req, res) => {
+  const mv = db.get('SELECT * FROM bank_movements WHERE id = ?', [req.params.id]);
+  if (!mv) return res.status(404).json({ error: 'Movimiento no encontrado' });
+  if (mv.status === 'asignado') return res.status(400).json({ error: 'Este movimiento ya está asignado; primero deshaz la asignación' });
+  if (!(mv.deposit > 0)) return res.status(400).json({ error: 'Solo se pueden asignar depósitos (abonos)' });
+  const unit = db.get('SELECT * FROM units WHERE id = ?', [req.body.unit_id]);
+  if (!unit) return res.status(400).json({ error: 'Unidad no válida' });
+  const pending = db.all("SELECT * FROM charges WHERE unit_id = ? AND status = 'pendiente' ORDER BY period ASC, id ASC", [unit.id]);
+  if (!pending.length) return res.status(400).json({ error: 'Esa unidad no tiene cargos pendientes' });
+  let remaining = Math.round(mv.deposit * 100) / 100;
+  const paid = [];
+  for (const ch of pending) {
+    const amt = Math.round(Number(ch.amount) * 100) / 100;
+    if (amt > remaining + 0.001) break;
+    db.run("UPDATE charges SET status = 'pagado', paid_at = ?, paid_method = 'transferencia' WHERE id = ?", [mv.date, ch.id]);
+    paid.push(ch.id);
+    remaining = Math.round((remaining - amt) * 100) / 100;
+  }
+  if (!paid.length) {
+    return res.status(400).json({ error: `El depósito de ${mv.deposit} no cubre el cargo pendiente más antiguo de la unidad (${pending[0].concept} ${pending[0].period}: ${pending[0].amount})` });
+  }
+  db.run("UPDATE bank_movements SET status = 'asignado', assigned_unit_id = ?, assigned_charges = ? WHERE id = ?",
+    [unit.id, JSON.stringify(paid), mv.id]);
+  res.json({ ok: true, paid_charges: paid, applied: Math.round((mv.deposit - remaining) * 100) / 100, leftover: remaining });
+});
+app.post('/api/reconciliation/:id/unassign', requireAdmin, (req, res) => {
+  const mv = db.get('SELECT * FROM bank_movements WHERE id = ?', [req.params.id]);
+  if (!mv) return res.status(404).json({ error: 'Movimiento no encontrado' });
+  if (mv.status !== 'asignado') return res.status(400).json({ error: 'Este movimiento no está asignado' });
+  let ids = [];
+  try { ids = JSON.parse(mv.assigned_charges || '[]'); } catch (e) { ids = []; }
+  let reverted = 0;
+  for (const cid of ids) {
+    const ch = db.get('SELECT * FROM charges WHERE id = ?', [cid]);
+    if (ch && ch.status === 'pagado') {
+      db.run("UPDATE charges SET status = 'pendiente', paid_at = NULL, paid_method = '' WHERE id = ?", [cid]);
+      reverted++;
+    }
+  }
+  db.run("UPDATE bank_movements SET status = 'sin_asignar', assigned_unit_id = NULL, assigned_charges = '' WHERE id = ?", [mv.id]);
+  res.json({ ok: true, reverted });
+});
+app.post('/api/reconciliation/:id/ignore', requireAdmin, (req, res) => {
+  const mv = db.get('SELECT * FROM bank_movements WHERE id = ?', [req.params.id]);
+  if (!mv) return res.status(404).json({ error: 'Movimiento no encontrado' });
+  if (mv.status === 'asignado') return res.status(400).json({ error: 'Primero deshaz la asignación' });
+  db.run("UPDATE bank_movements SET status = 'ignorado' WHERE id = ?", [mv.id]);
+  res.json({ ok: true });
+});
+app.post('/api/reconciliation/:id/unignore', requireAdmin, (req, res) => {
+  db.run("UPDATE bank_movements SET status = 'sin_asignar' WHERE id = ? AND status = 'ignorado'", [req.params.id]);
+  res.json({ ok: true });
+});
+app.delete('/api/reconciliation/:id', requireAdmin, (req, res) => {
+  const mv = db.get('SELECT * FROM bank_movements WHERE id = ?', [req.params.id]);
+  if (!mv) return res.status(404).json({ error: 'Movimiento no encontrado' });
+  if (mv.status === 'asignado') return res.status(400).json({ error: 'Primero deshaz la asignación para poder eliminar el movimiento' });
+  db.run('DELETE FROM bank_movements WHERE id = ?', [req.params.id]);
+  res.json({ ok: true });
+});
+
 // ---------------------------------------------------------- respaldo / importación
 // Pensado para la migración desde el Space: exporta todo en JSON (sin sesiones
 // ni la contraseña) y permite importar ese mismo formato en una base vacía.
-const EXPORT_TABLES = ['condos', 'units', 'residents', 'charges', 'readings', 'reservations', 'announcements', 'visits', 'tickets', 'feedback', 'assets'];
+const EXPORT_TABLES = ['condos', 'units', 'residents', 'charges', 'readings', 'reservations', 'announcements', 'visits', 'tickets', 'feedback', 'assets', 'bank_movements'];
 app.get('/api/backup', requireAdmin, (req, res) => {
   const out = { app: 'promadis', version: 1, exported_at: now() };
   for (const t of EXPORT_TABLES) out[t] = db.all(`SELECT * FROM ${t}`);
